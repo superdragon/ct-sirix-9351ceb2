@@ -1,0 +1,603 @@
+package io.sirix.rest
+
+import io.netty.handler.codec.http.HttpResponseStatus
+import io.vertx.core.buffer.Buffer
+import io.vertx.core.http.HttpHeaders
+import io.vertx.core.http.HttpMethod
+import io.vertx.core.http.HttpServer
+import io.vertx.core.json.DecodeException
+import io.vertx.core.json.JsonObject
+import io.vertx.core.net.PemKeyCertOptions
+import io.vertx.ext.auth.JWTOptions
+import io.vertx.ext.auth.authorization.AuthorizationProvider
+import io.vertx.ext.auth.impl.UserConverter
+import io.vertx.ext.auth.impl.UserImpl
+import io.vertx.ext.auth.oauth2.OAuth2Auth
+import io.vertx.ext.auth.oauth2.OAuth2AuthorizationURL
+import io.vertx.ext.auth.oauth2.OAuth2FlowType
+import io.vertx.ext.auth.oauth2.Oauth2Credentials
+import io.vertx.ext.auth.oauth2.authorization.KeycloakAuthorization
+import io.vertx.ext.auth.oauth2.providers.KeycloakAuth
+import io.vertx.ext.web.Route
+import io.vertx.ext.web.Router
+import io.vertx.ext.web.RoutingContext
+import io.vertx.ext.web.handler.BodyHandler
+import io.vertx.ext.web.handler.CorsHandler
+import io.vertx.ext.web.handler.HttpException
+import io.vertx.kotlin.core.http.httpServerOptionsOf
+import io.vertx.kotlin.coroutines.CoroutineVerticle
+import io.vertx.kotlin.coroutines.coAwait
+import io.vertx.kotlin.ext.auth.oauth2.oAuth2OptionsOf
+import kotlinx.coroutines.withTimeoutOrNull
+import java.net.HttpURLConnection
+import io.sirix.access.DatabasesInternals
+import io.sirix.rest.crud.CreateMultipleResources
+import io.sirix.rest.crud.DeleteHandler
+import io.sirix.rest.crud.DiffHandler
+import io.sirix.rest.crud.GetHandler
+import io.sirix.rest.crud.HistoryHandler
+import io.sirix.rest.crud.PathSummaryHandler
+import io.sirix.rest.crud.json.JsonCreate
+import org.slf4j.LoggerFactory
+import io.sirix.rest.crud.json.JsonHead
+import io.sirix.rest.crud.json.JsonUpdate
+import io.sirix.rest.crud.xml.XmlCreate
+import io.sirix.rest.crud.xml.XmlHead
+import io.sirix.rest.crud.xml.XmlUpdate
+import java.nio.file.Files
+import java.nio.file.Path
+import java.nio.file.Paths
+import java.util.UUID
+
+class SirixVerticle : CoroutineVerticle() {
+    companion object {
+        private val logger = LoggerFactory.getLogger(SirixVerticle::class.java)
+
+        /** Maximum time in milliseconds to wait for the HTTP server to close during shutdown. */
+        private const val SHUTDOWN_TIMEOUT_MS = 30_000L
+    }
+
+    /** User home directory. */
+    private val userHome = System.getProperty("user.home")
+
+    /** Storage for databases: Sirix data in home directory. */
+    private val location = Paths.get(userHome, "sirix-data")
+
+    /** Reference to the HTTP server for graceful shutdown. */
+    private var httpServer: HttpServer? = null
+
+    override suspend fun start() {
+        // Auto-load config from sirix-docker-conf.json when no config is passed
+        // (needed for native image where picocli -conf flag doesn't work)
+        if (config.isEmpty) {
+            val configFile = Path.of("sirix-docker-conf.json")
+            if (Files.exists(configFile)) {
+                logger.info("Loading config from {}", configFile.toAbsolutePath())
+                val fileConfig = JsonObject(Files.readString(configFile))
+                fileConfig.forEach { (key, value) -> config.put(key, value) }
+            }
+        }
+
+        val router = createRouter()
+
+        // Start an HTTP/2 server
+        val server = if (config.getBoolean("use.http", false)) {
+            vertx.createHttpServer(
+                httpServerOptionsOf()
+                    .setSsl(false)
+            )
+        } else {
+            vertx.createHttpServer(
+                httpServerOptionsOf()
+                    .setSsl(true)
+                    .setUseAlpn(true)
+                    .setKeyCertOptions(
+                        PemKeyCertOptions().setKeyPath(location.resolve("key.pem").toString())
+                            .setCertPath(
+                                location.resolve("cert.pem").toString()
+                            )
+                    )
+            )
+        }
+
+        httpServer = server
+        listen(server, router)
+    }
+
+    override suspend fun stop() {
+        logger.info("Graceful shutdown starting")
+
+        // Close HTTP server: stops accepting new connections and waits for in-flight requests
+        val serverClosed = httpServer?.let { server ->
+            withTimeoutOrNull(SHUTDOWN_TIMEOUT_MS) {
+                try {
+                    server.close().coAwait()
+                    logger.info("HTTP server closed successfully")
+                    true
+                } catch (e: Exception) {
+                    logger.warn("Error closing HTTP server", e)
+                    false
+                }
+            }
+        }
+        if (serverClosed == null && httpServer != null) {
+            logger.warn("HTTP server close timed out after {} ms", SHUTDOWN_TIMEOUT_MS)
+        }
+
+        // Close all open Sirix databases to flush pending writes
+        val openDatabases = DatabasesInternals.getOpenDatabases()
+        if (openDatabases.isNotEmpty()) {
+            logger.info("Closing {} open database path(s)", openDatabases.size)
+            for ((path, databases) in openDatabases) {
+                for (database in databases) {
+                    try {
+                        database.close()
+                    } catch (e: Exception) {
+                        logger.warn("Error closing database at {}", path, e)
+                    }
+                }
+            }
+        }
+
+        logger.info("Graceful shutdown complete")
+    }
+
+    private suspend fun listen(server: HttpServer, router: Router) {
+        server.requestHandler { router.handle(it) }
+            .listen(config.getInteger("port", 9443)).coAwait()
+    }
+
+    /**
+     * Resolves a configuration value with the following precedence:
+     * 1. Environment variable (if set and non-blank)
+     * 2. Vert.x config (from JSON config file or deployment options)
+     * 3. Provided default value
+     */
+    private fun resolveConfig(envVar: String, configKey: String, default: String? = null): String? {
+        val envValue = System.getenv(envVar)
+        if (!envValue.isNullOrBlank()) {
+            return envValue
+        }
+        return config.getString(configKey, default)
+    }
+
+    private suspend fun createRouter() = Router.router(vertx).apply {
+        val oAuth2FlowType = OAuth2FlowType.valueOf(config.getString("oAuthFlowType", "PASSWORD"))
+
+        // Authentication mode: "keycloak" (default, production) or "none" (local development —
+        // no Keycloak required, every request runs as an all-permissions admin user).
+        val authMode = (resolveConfig("SIRIX_AUTH_MODE", "auth.mode", "keycloak") ?: "keycloak")
+            .trim().lowercase()
+
+        val keycloak: OAuth2Auth
+        val authz: AuthorizationProvider
+        when (authMode) {
+            "none" -> {
+                logger.warn("**********************************************************************")
+                logger.warn("* AUTHENTICATION IS DISABLED (auth.mode=none).                       *")
+                logger.warn("* Every request is treated as an admin user with ALL permissions.   *")
+                logger.warn("* This mode is for local development only — NEVER expose it to a    *")
+                logger.warn("* network. Remove auth.mode=none / SIRIX_AUTH_MODE=none to restore  *")
+                logger.warn("* the default Keycloak-based authentication.                        *")
+                logger.warn("**********************************************************************")
+                keycloak = NoneAuth
+                authz = NoneAuth
+            }
+
+            "keycloak" -> {
+                val clientSecret = resolveConfig("SIRIX_KEYCLOAK_CLIENT_SECRET", "client.secret")
+                val clientId = resolveConfig("SIRIX_KEYCLOAK_CLIENT_ID", "client.id", "sirix")
+                val keycloakUrl = resolveConfig("SIRIX_KEYCLOAK_URL", "keycloak.url")
+
+                val oauth2Config = oAuth2OptionsOf()
+                    .setSite(keycloakUrl)
+                    .setClientId(clientId)
+                    .setClientSecret(clientSecret)
+                    .setTokenPath(config.getString("token.path"))
+                    .setAuthorizationPath(config.getString("auth.path"))
+                    .setJWTOptions(
+                        JWTOptions().setAudience(
+                            mutableListOf("account")
+                        )
+                    )
+
+                keycloak = try {
+                    KeycloakAuth.discover(vertx, oauth2Config).coAwait()
+                } catch (e: Exception) {
+                    // Fail fast with an actionable message instead of an opaque deployment error:
+                    // an unreachable Keycloak is the single most common first-run failure.
+                    logger.error(
+                        "OpenID Connect discovery against Keycloak at '{}' failed ({}). " +
+                                "Start Keycloak first (e.g. `docker compose up keycloak` — see docker-compose.yml) " +
+                                "or, for local development without Keycloak, start the server with auth.mode=none " +
+                                "(config key \"auth.mode\" or env var SIRIX_AUTH_MODE=none). See docs/QUICKSTART.md.",
+                        keycloakUrl,
+                        e.message
+                    )
+                    throw e
+                }
+                authz = KeycloakAuthorization.create()
+            }
+
+            else -> throw IllegalArgumentException(
+                "Unknown auth.mode '$authMode' (supported values: \"keycloak\", \"none\")"
+            )
+        }
+
+        val allowedHeaders = HashSet<String>()
+        allowedHeaders.add("x-requested-with")
+        allowedHeaders.add("Access-Control-Allow-Origin")
+        allowedHeaders.add("origin")
+        allowedHeaders.add("Content-Type")
+        allowedHeaders.add("accept")
+        allowedHeaders.add("X-PINGARUNER")
+        allowedHeaders.add("Authorization")
+        allowedHeaders.add("ETag")
+
+        val allowedMethods = HashSet<HttpMethod>()
+        allowedMethods.add(HttpMethod.GET)
+        allowedMethods.add(HttpMethod.HEAD)
+        allowedMethods.add(HttpMethod.POST)
+        allowedMethods.add(HttpMethod.OPTIONS)
+
+        allowedMethods.add(HttpMethod.DELETE)
+        allowedMethods.add(HttpMethod.PATCH)
+        allowedMethods.add(HttpMethod.PUT)
+
+        var allowedOriginPattern = config.getString(
+            "cors.allowedOriginPattern",
+            "*"
+        )
+        if ("*" == allowedOriginPattern) {
+            allowedOriginPattern = ".*"
+        }
+
+        this.route().handler(
+            CorsHandler.create()
+                .addOriginWithRegex(allowedOriginPattern)
+                .allowedHeaders(allowedHeaders)
+                .allowedMethods(allowedMethods)
+                .allowCredentials(
+                    config.getBoolean("cors.allowCredentials", false)
+                )
+        )
+
+        // Security headers
+        this.route().handler { ctx ->
+            ctx.response()
+                .putHeader("X-Content-Type-Options", "nosniff")
+                .putHeader("X-Frame-Options", "DENY")
+                .putHeader("X-XSS-Protection", "0")
+                .putHeader("Cache-Control", "no-store")
+                .putHeader("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'")
+                .putHeader("Referrer-Policy", "strict-origin-when-cross-origin")
+                .putHeader("Permissions-Policy", "geolocation=(), camera=(), microphone=()")
+            ctx.next()
+        }
+
+        // Metrics collection and /metrics endpoint (unauthenticated, like /health)
+        MetricsHandler.install(this)
+
+        // Health check endpoint (unauthenticated, for orchestration probes)
+        get("/health").handler { ctx ->
+            ctx.response()
+                .putHeader(HttpHeaders.CONTENT_TYPE, "application/json")
+                .end("""{"status":"UP"}""")
+        }
+
+        // OpenAPI specification (unauthenticated, like /health and /metrics): static
+        // documentation that mirrors the repository copy, so serving it without a token is
+        // safe and lets Swagger UI / client generators fetch it without a Keycloak round-trip.
+        // Loaded once at router build; the byte array is immutable, so wrapping it per
+        // request is allocation-cheap and avoids Netty buffer-reuse pitfalls.
+        val openApiSpec = SirixVerticle::class.java.getResourceAsStream("/openapi.yaml")?.use { it.readBytes() }
+        get("/openapi.yaml").handler { ctx ->
+            if (openApiSpec == null) {
+                ctx.fail(
+                    HttpException(
+                        HttpResponseStatus.NOT_FOUND.code(),
+                        "openapi.yaml is missing from the classpath."
+                    )
+                )
+            } else {
+                ctx.response()
+                    .putHeader(HttpHeaders.CONTENT_TYPE, "text/yaml; charset=utf-8")
+                    .end(Buffer.buffer(openApiSpec))
+            }
+        }
+
+        get("/user/authorize").coroutineHandler { rc ->
+            if (oAuth2FlowType != OAuth2FlowType.AUTH_CODE) {
+                rc.response().statusCode = HttpURLConnection.HTTP_BAD_REQUEST
+            } else {
+                val redirectUri =
+                    rc.queryParam("redirect_uri").getOrElse(0) { config.getString("redirect.uri") }
+                val state = rc.queryParam("state").getOrElse(0) { UUID.randomUUID().toString() }
+
+                val authorizationUri = keycloak.authorizeURL(
+                    OAuth2AuthorizationURL()
+                        .setRedirectUri(redirectUri)
+                        .setState(state)
+                )
+
+                rc.response().putHeader("Location", authorizationUri)
+                    .setStatusCode(HttpURLConnection.HTTP_MOVED_TEMP)
+                    .end()
+            }
+        }
+
+        post("/token").handler(BodyHandler.create()).coroutineHandler { rc ->
+            try {
+                val dataToAuthenticate: JsonObject =
+                    when (rc.request().getHeader(HttpHeaders.CONTENT_TYPE)) {
+                        "application/json" -> rc.body().asJsonObject()
+                        "application/x-www-form-urlencoded" -> formToJson(rc)
+                        else -> rc.body().asJsonObject()
+                    }
+
+                when {
+                    dataToAuthenticate.containsKey("refresh_token") -> refreshToken(keycloak, dataToAuthenticate, rc)
+                    rc.queryParam("refresh_token") != null && rc.queryParam("refresh_token").isNotEmpty() -> {
+                        val json = JsonObject()
+                            .put("refresh_token", rc.queryParam("refresh_token"))
+                        refreshToken(keycloak, json, rc)
+                    }
+
+                    else -> getToken(keycloak, dataToAuthenticate, rc, oAuth2FlowType)
+                }
+            } catch (e: DecodeException) {
+                // A malformed request body is a CLIENT error, not a 500.
+                rc.fail(
+                    HttpException(
+                        HttpResponseStatus.BAD_REQUEST.code(),
+                        "\"application/json\" and \"application/x-www-form-urlencoded\" are supported Content-Types." +
+                                "If none is specified it's tried to parse as JSON"
+                    )
+                )
+            }
+        }
+
+        post("/logout").handler(BodyHandler.create()).coroutineHandler { rc ->
+            handleLogout(rc, keycloak)
+        }
+
+        // "/"
+        post("/")
+            .handler(BodyHandler.create())
+            .coroutineHandler {
+                Auth(keycloak, authz, AuthRole.VIEW).handle(it)
+                it.next()
+            }.coroutineHandler {
+                GetHandler(location, keycloak, authz).handle(it)
+            }
+
+        get("/").coroutineHandler {
+            Auth(keycloak, authz, AuthRole.VIEW).handle(it)
+            it.next()
+        }.coroutineHandler {
+            GetHandler(location, keycloak, authz).handle(it)
+        }
+
+        delete("/").coroutineHandler {
+            Auth(keycloak, authz, AuthRole.DELETE).handle(it)
+            it.next()
+        }.coroutineHandler {
+            DeleteHandler(location, authz).handle(it)
+        }
+
+        // "/:database"
+        post("/:database")
+            .consumes("multipart/form-data")
+            .handler(BodyHandler.create())
+            .coroutineHandler {
+                Auth(keycloak, authz, AuthRole.CREATE).handle(it)
+                it.next()
+            }.coroutineHandler {
+                CreateMultipleResources(location).handle(it)
+            }
+
+        get("/:database").coroutineHandler {
+            Auth(keycloak, authz, AuthRole.VIEW).handle(it)
+            it.next()
+        }.coroutineHandler {
+            GetHandler(location, keycloak, authz).handle(it)
+        }
+
+        put("/:database")
+            .consumes("application/xml")
+            .handler(BodyHandler.create())
+            .coroutineHandler {
+                Auth(keycloak, authz, AuthRole.CREATE).handle(it)
+                it.next()
+            }.coroutineHandler {
+                XmlCreate(location, false).handle(it)
+            }
+        put("/:database").consumes("application/json").coroutineHandler {
+            Auth(keycloak, authz, AuthRole.CREATE).handle(it)
+            it.next()
+        }.coroutineHandler {
+            JsonCreate(location, true).handle(it)
+        }
+
+        delete("/:database").coroutineHandler {
+            Auth(keycloak, authz, AuthRole.DELETE).handle(it)
+            it.next()
+        }.coroutineHandler {
+            DeleteHandler(location, authz).handle(it)
+        }
+
+        // "/:database/:resource"
+        head("/:database/:resource").produces("application/xml").coroutineHandler {
+            Auth(keycloak, authz, AuthRole.VIEW).handle(it)
+            it.next()
+        }.coroutineHandler {
+            XmlHead(location).handle(it)
+        }
+
+        head("/:database/:resource").produces("application/json").coroutineHandler {
+            Auth(keycloak, authz, AuthRole.VIEW).handle(it)
+            it.next()
+        }.coroutineHandler {
+            JsonHead(location).handle(it)
+        }
+
+        post("/:database/:resource")
+            .consumes("application/xml")
+            .produces("application/xml")
+            .handler(BodyHandler.create())
+            .coroutineHandler {
+                Auth(keycloak, authz, AuthRole.MODIFY).handle(it)
+                it.next()
+            }.coroutineHandler {
+                XmlUpdate(location).handle(it)
+            }
+        post("/:database/:resource")
+            .consumes("application/json")
+            .produces("application/json")
+            .handler(BodyHandler.create())
+            .coroutineHandler {
+                Auth(keycloak, authz, AuthRole.MODIFY).handle(it)
+                it.next()
+            }.coroutineHandler {
+                JsonUpdate(location).handle(it)
+            }
+
+        post("/:database/:resource")
+            .handler(BodyHandler.create())
+            .coroutineHandler {
+                Auth(keycloak, authz, AuthRole.VIEW).handle(it)
+                it.next()
+            }.coroutineHandler {
+                GetHandler(location, keycloak, authz).handle(it)
+            }
+
+        get("/:database/:resource").coroutineHandler {
+            Auth(keycloak, authz, AuthRole.VIEW).handle(it)
+            it.next()
+        }.coroutineHandler {
+            GetHandler(location, keycloak, authz).handle(it)
+        }
+
+        put("/:database/:resource").consumes("application/xml").coroutineHandler {
+            Auth(keycloak, authz, AuthRole.CREATE).handle(it)
+            it.next()
+        }.coroutineHandler {
+            XmlCreate(location, false).handle(it)
+        }
+        put("/:database/:resource").consumes("application/json").coroutineHandler {
+            Auth(keycloak, authz, AuthRole.CREATE).handle(it)
+            it.next()
+        }.coroutineHandler {
+            JsonCreate(location, false).handle(it)
+        }
+
+        delete("/:database/:resource").coroutineHandler {
+            Auth(keycloak, authz, AuthRole.DELETE).handle(it)
+            it.next()
+        }.coroutineHandler {
+            DeleteHandler(location, authz).handle(it)
+        }
+
+        // "/:database/:resource/subroutes"
+        get("/:database/:resource/history").produces("application/json").coroutineHandler {
+            Auth(keycloak, authz, AuthRole.VIEW).handle(it)
+            it.next()
+        }.coroutineHandler {
+            HistoryHandler(location, authz).handle(it)
+        }
+        get("/:database/:resource/diff").produces("application/json").coroutineHandler {
+            Auth(keycloak, authz, AuthRole.VIEW).handle(it)
+            it.next()
+        }.coroutineHandler {
+            DiffHandler(location, authz).handle(it)
+        }
+        get("/:database/:resource/pathSummary").produces("application/json").coroutineHandler {
+            Auth(keycloak, authz, AuthRole.VIEW).handle(it)
+            it.next()
+        }.coroutineHandler {
+            PathSummaryHandler(location, authz).handle(it)
+        }
+
+        // Exception with status code
+        route().handler { ctx ->
+            ctx.fail(HttpException(HttpResponseStatus.NOT_FOUND.code()))
+        }
+
+        route().failureHandler(routerFailureHandler())
+    }
+
+    /**
+     * Every path must TERMINATE the response: an onSuccess-only chain leaves the request hanging
+     * until the client timeout whenever a revoke fails or the body has no valid principal.
+     */
+    private fun handleLogout(rc: RoutingContext, keycloak: OAuth2Auth) {
+        val user = try {
+            UserConverter.decode(rc.body().asJsonObject())
+        } catch (e: Exception) {
+            rc.fail(HttpException(HttpResponseStatus.BAD_REQUEST.code(), "Invalid logout payload."))
+            return
+        }
+        keycloak.revoke(user, "access-token")
+            .onSuccess {
+                keycloak.revoke(user, "refresh-token")
+                    .onSuccess { rc.response().end() }
+                    .onFailure { err -> rc.fail(err) }
+            }
+            .onFailure { err -> rc.fail(err) }
+    }
+
+    private suspend fun getToken(
+        keycloak: OAuth2Auth,
+        dataToAuthenticate: JsonObject,
+        rc: RoutingContext,
+        oAuth2FlowType: OAuth2FlowType
+    ) {
+        val credentials = Oauth2Credentials(dataToAuthenticate)
+            .setFlow(oAuth2FlowType)
+        val user = keycloak.authenticate(credentials).coAwait()
+        rc.response().end(user.principal().toString())
+    }
+
+    private fun refreshToken(
+        keycloak: OAuth2Auth,
+        dataToAuthenticate: JsonObject,
+        rc: RoutingContext
+    ) {
+        val user = UserImpl(dataToAuthenticate, JsonObject())
+        keycloak.refresh(user).onSuccess { refreshedUser ->
+            rc.response().end(refreshedUser.principal().toString())
+        }.onFailure { err ->
+            rc.fail(err)
+        }
+    }
+
+    private fun formToJson(rc: RoutingContext): JsonObject {
+        val formAttributes = rc.request().formAttributes()
+        val refreshToken: String? =
+            formAttributes.get("refresh_token")
+        if (refreshToken == null) {
+            val code =
+                formAttributes.get("code")
+            val redirectUri =
+                formAttributes.get("redirect_uri")
+            val responseType =
+                formAttributes.get("response_type")
+
+            return JsonObject()
+                .put("code", code)
+                .put("redirect_uri", redirectUri)
+                .put("response_type", responseType)
+        } else {
+            return JsonObject()
+                .put("refresh_token", refreshToken)
+        }
+    }
+
+    /**
+     * An extension method for simplifying coroutines usage with Vert.x Web routers. Delegates to
+     * the shared bridge in RequestFailureHandling.kt, which maps EVERY failure (Errors included)
+     * to the request's failure handler.
+     */
+    private fun Route.coroutineHandler(fn: suspend (RoutingContext) -> Unit): Route =
+        coroutineHandler(this@SirixVerticle, fn)
+}

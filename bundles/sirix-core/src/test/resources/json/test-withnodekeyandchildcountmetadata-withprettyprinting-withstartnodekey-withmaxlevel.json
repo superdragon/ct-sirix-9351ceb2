@@ -1,0 +1,64 @@
+{
+  "key": "tada",
+  "metadata": {
+    "nodeKey": 12
+  },
+  "value": {
+    "metadata": {
+      "nodeKey": 13,
+      "childCount": 5
+    },
+    "value": [
+      {
+        "metadata": {
+          "nodeKey": 14,
+          "childCount": 1
+        },
+        "value": [
+          {
+            "key": "foo",
+            "metadata": {
+              "nodeKey": 15
+            },
+            "value": "bar"
+          }
+        ]
+      },
+      {
+        "metadata": {
+          "nodeKey": 16,
+          "childCount": 1
+        },
+        "value": [
+          {
+            "key": "baz",
+            "metadata": {
+              "nodeKey": 17
+            },
+            "value": false
+          }
+        ]
+      },
+      {
+        "metadata": {
+          "nodeKey": 18
+        },
+        "value": "boo"
+      },
+      {
+        "metadata": {
+          "nodeKey": 19,
+          "childCount": 0
+        },
+        "value": {}
+      },
+      {
+        "metadata": {
+          "nodeKey": 20,
+          "childCount": 0
+        },
+        "value": []
+      }
+    ]
+  }
+}

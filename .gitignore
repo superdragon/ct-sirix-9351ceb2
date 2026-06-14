@@ -1,0 +1,77 @@
+# Generic files to ignore
+*~
+*.lock
+*.DS_Store
+*.swp
+*.out
+
+# IntelliJ files
+*.idea
+*.iml
+_windows/
+codestyles/
+code.style.schemes.xml
+debugger.renderers.xml
+debugger.xml
+filetypes.xml
+parameter.hints.xml
+out/
+
+# Eclipse files 
+*.settings
+*.project
+*.classpath
+
+# Visual Studio Code files
+settings.json
+# ...but the Claude Code hook config is project configuration and must be tracked
+!.claude/settings.json
+
+# Cursor IDE files
+.cursor/
+# Java classfiles
+*.class
+
+# Maven target dir
+.settings/org.maven.ide.eclipse.prefs
+.idea/workspace.xml
+doc
+lib
+target
+
+# Gradle
+.gradle
+build/
+bin/
+
+# Sirix project
+sirix-performance
+bundles/sirix-rest-api/.idea/vcs.xml
+bundles/sirix-rest-api/.idea/compiler.xml
+/bundles/sirix-kotlin-api/logs/sirix.log
+/bundles/sirix-query/zgc-generational-insert.log
+/bundles/sirix-kotlin-cli/zgc-generational-insert.log
+/bundles/sirix-kotlin-api/zgc-generational-insert.log
+/bundles/sirix-rest-api/zgc-generational-insert.log
+/bundles/sirix-core/zgc-generational-insert.log
+/bundles/sirix-core/src/test/resources/json/cityofchicago.json
+/bundles/sirix-core/bin/
+
+# Diagnostic and profiling files
+memory-leak-diagnostic.log
+*.jfr
+async-profiler-*/
+**/g1.log.*
+
+# Large log files
+*.log
+testAllTenth-*.log
+fmse-*.log
+*-debug-*.log
+*-leak-analysis-*.log
+
+# AI development docs (kept in private repo)
+ai-docs/
+
+# Binna's thesis — external reference, kept locally but not tracked in the repo
+/thesis.pdf

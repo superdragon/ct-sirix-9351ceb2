@@ -1,0 +1,193 @@
+# This workflow will build a Java project with Gradle
+# For more information see: https://help.github.com/actions/language-and-framework-guides/building-and-testing-java-with-gradle
+
+name: Java CI with Gradle
+on:
+  push:
+    branches:
+      - main
+      - '[0-9]+.[0-9]+'
+  pull_request:
+    branches:
+      - main
+      - '[0-9]+.[0-9]+'
+  schedule:
+    - cron: '0 4 * * *'
+jobs:
+  Build:
+    name: Compile and package
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Install JDK
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '25'
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+      - name: Compile and package
+        run: ./gradlew classes testClasses :sirix-rest-api:shadowJar --parallel --refresh-dependencies
+      - name: Cache build output
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            **/build
+          key: build-${{ github.run_id }}
+
+  TestCore:
+    name: Test sirix-core
+    needs: Build
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Install JDK
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '25'
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+      - name: Restore build output
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            **/build
+          key: build-${{ github.run_id }}
+      - name: Test sirix-core
+        run: ./gradlew :sirix-core:test --info --stacktrace
+
+  TestQuery:
+    name: Test sirix-query, sirix-kotlin-api, sirix-kotlin-cli
+    needs: Build
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Install JDK
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '25'
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+      - name: Restore build output
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            **/build
+          key: build-${{ github.run_id }}
+      - name: Test sirix-query, sirix-kotlin-api, and sirix-kotlin-cli
+        run: ./gradlew :sirix-query:test :sirix-kotlin-api:test :sirix-kotlin-cli:test --parallel --info --stacktrace
+
+  TestRestApi:
+    name: Test sirix-rest-api + Python client
+    needs: Build
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Install JDK
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '25'
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+      - name: Restore build output
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            **/build
+          key: build-${{ github.run_id }}
+      - name: Checkout Python client
+        uses: actions/checkout@v4
+        with:
+          repository: sirixdb/sirix-python-client
+          path: ./sirix-python-client
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.9"
+          architecture: x64
+      - name: Install Python client dependencies and run tests
+        run: |
+          docker compose up -d keycloak
+          python -m pip install --upgrade pip
+          pip install -r sirix-python-client/requirements-all.txt
+          sleep 40
+          java -Xms1g -Xmx4g --enable-preview --enable-native-access=ALL-UNNAMED --add-modules=jdk.incubator.vector --add-exports=java.base/jdk.internal.ref=ALL-UNNAMED --add-exports=java.base/sun.nio.ch=ALL-UNNAMED --add-exports=jdk.unsupported/sun.misc=ALL-UNNAMED --add-exports=jdk.compiler/com.sun.tools.javac.file=ALL-UNNAMED --add-opens=jdk.compiler/com.sun.tools.javac=ALL-UNNAMED --add-opens=java.base/java.lang=ALL-UNNAMED --add-opens=java.base/java.lang.reflect=ALL-UNNAMED --add-opens=java.base/java.io=ALL-UNNAMED --add-opens=java.base/java.util=ALL-UNNAMED -jar ./bundles/sirix-rest-api/build/libs/sirix-rest-api-*-fat.jar -conf ./bundles/sirix-rest-api/src/main/resources/sirix-conf.json &
+          echo "Waiting for REST API on port 9443..."
+          for i in $(seq 1 120); do
+            if curl -s -o /dev/null http://localhost:9443/ 2>/dev/null; then
+              echo "REST API is up after ${i}s"
+              break
+            fi
+            if [ "$i" -eq 120 ]; then
+              echo "REST API failed to start within 120s"
+              exit 1
+            fi
+            sleep 1
+          done
+          python -m pytest sirix-python-client -v
+
+  NativeImageTest:
+    name: Native Image (${{ matrix.module }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        module: [sirix-query, sirix-kotlin-cli, sirix-rest-api]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Install GraalVM
+        uses: graalvm/setup-graalvm@v1
+        with:
+          java-version: '25'
+          distribution: 'graalvm'
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+      - name: JVM smoke test
+        run: ./gradlew :${{ matrix.module }}:nativeImageSmokeTest --info
+      - name: Stop Gradle daemon (free memory for native compilation)
+        run: ./gradlew --stop
+      - name: Native image smoke test
+        run: ./gradlew :${{ matrix.module }}:nativeSmokeTest --no-daemon --info
+
+  Deploy:
+    name: Deploy to OSSRH and Docker Hub
+    if: ${{ github.repository_owner == 'sirixdb' && (github.event_name == 'push' || github.event_name == 'schedule') }}
+    needs: [TestCore, TestQuery, TestRestApi]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      SONATYPE_NEXUS_USERNAME: ${{ secrets.SONATYPE_USERNAME_TOKEN }}
+      SONATYPE_NEXUS_PASSWORD: ${{ secrets.SONATYPE_PASSWORD_TOKEN }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Install JDK
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '25'
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+      - name: Gradle deploy
+        run: ./gradlew travisReleaseSnapshot --info
+      - name: Login to Docker Hub
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+      - name: Docker Hub deploy
+        run: bash docker_push.sh

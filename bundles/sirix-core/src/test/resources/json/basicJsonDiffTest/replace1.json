@@ -1,0 +1,1 @@
+{"database":"json-path1","resource":"shredded","old-revision":1,"new-revision":2,"diffs":[{"update":{"nodeKey":2,"path":"/baz","deweyID":"1.17.17","depth":2,"type":"string","value":"test"}}]}

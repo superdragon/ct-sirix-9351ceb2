@@ -1,0 +1,287 @@
+/**
+ * Copyright (c) 2011, University of Konstanz, Distributed Systems Group All rights reserved.
+ * <p>
+ * Redistribution and use in source and binary forms, with or without modification, are permitted
+ * provided that the following conditions are met: * Redistributions of source code must retain the
+ * above copyright notice, this list of conditions and the following disclaimer. * Redistributions
+ * in binary form must reproduce the above copyright notice, this list of conditions and the
+ * following disclaimer in the documentation and/or other materials provided with the distribution.
+ * * Neither the name of the University of Konstanz nor the names of its contributors may be used to
+ * endorse or promote products derived from this software without specific prior written permission.
+ * <p>
+ * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND ANY EXPRESS OR
+ * IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND
+ * FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL <COPYRIGHT HOLDER> BE LIABLE
+ * FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING,
+ * BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS;
+ * OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT,
+ * STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+ * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+ */
+package io.sirix.node.delegates;
+
+import io.sirix.utils.ToStringHelper;
+import io.sirix.node.NodeKind;
+import io.sirix.node.SirixDeweyID;
+import io.sirix.node.interfaces.Node;
+import io.sirix.settings.Fixed;
+import io.sirix.utils.NamePageHash;
+import io.sirix.node.BytesOut;
+import net.openhft.hashing.LongHashFunction;
+import org.jspecify.annotations.Nullable;
+
+/**
+ * Delegate method for all nodes. That means that all nodes stored in Sirix are represented by an
+ * instance of the interface {@link Node} namely containing the position in the tree related to a
+ * parent-node, the related type and the corresponding hash recursively computed.
+ *
+ * @author Sebastian Graf, University of Konstanz
+ * @author Johannes Lichtenberger, University of Konstanz
+ */
+public class NodeDelegate implements Node {
+
+  /**
+   * Untyped type.
+   */
+  private static final int TYPE_KEY = NamePageHash.generateHashForString("xs:untyped");
+
+  /**
+   * Key of the current node. Must be unique for all nodes. Non-final to support singleton node reuse.
+   */
+  private long nodeKey;
+
+  /**
+   * The DeweyID data.
+   */
+  private byte[] deweyIDData;
+
+  /**
+   * Key of the parent node.
+   */
+  private long parentKey;
+
+  /**
+   * TypeKey of the parent node. Can be referenced later on over special pages.
+   */
+  private int typeKey;
+
+  /**
+   * Previous revision.
+   */
+  private int previousRevision;
+
+  /**
+   * Revision, when a node has been last modified.
+   */
+  private int lastModifiedRevision;
+
+  /**
+   * {@link SirixDeweyID} (needs to be deserialized). Volatile for safe double-checked locking in
+   * getDeweyID().
+   */
+  private volatile SirixDeweyID sirixDeweyID;
+
+  /**
+   * The hash function.
+   */
+  private final LongHashFunction hashFunction;
+
+  /**
+   * Constructor.
+   *
+   * @param nodeKey node key
+   * @param parentKey parent node key
+   * @param hashFunction the hash function used to compute hash codes
+   * @param previousRevision previous revision, when the node has changed
+   * @param lastModifiedRevision the revision, when the node has been last modified
+   * @param deweyID optional DeweyID
+   */
+  public NodeDelegate(final long nodeKey, final long parentKey, final LongHashFunction hashFunction,
+      final int previousRevision, final int lastModifiedRevision, final SirixDeweyID deweyID) {
+    assert parentKey >= Fixed.NULL_NODE_KEY.getStandardProperty();
+    this.nodeKey = nodeKey;
+    this.parentKey = parentKey;
+    this.hashFunction = hashFunction;
+    this.lastModifiedRevision = lastModifiedRevision;
+    this.previousRevision = previousRevision;
+    typeKey = TYPE_KEY;
+    this.sirixDeweyID = deweyID;
+  }
+
+  /**
+   * Constructor.
+   *
+   * @param nodeKey node key
+   * @param parentKey parent node key
+   * @param hashFunction the hash function used to compute hash codes
+   * @param previousRevision previous previousRevision, when the node has changed
+   * @param lastModifiedRevision the previousRevision, when the node has been last modified
+   * @param deweyID optional DeweyID
+   */
+  public NodeDelegate(final long nodeKey, final long parentKey, final LongHashFunction hashFunction,
+      final int previousRevision, final int lastModifiedRevision, final byte[] deweyID) {
+    assert parentKey >= Fixed.NULL_NODE_KEY.getStandardProperty();
+    this.nodeKey = nodeKey;
+    this.parentKey = parentKey;
+    this.hashFunction = hashFunction;
+    this.previousRevision = previousRevision;
+    this.lastModifiedRevision = lastModifiedRevision;
+    typeKey = TYPE_KEY;
+    deweyIDData = deweyID;
+  }
+
+  public LongHashFunction getHashFunction() {
+    return hashFunction;
+  }
+
+  @Override
+  public NodeKind getKind() {
+    return NodeKind.UNKNOWN;
+  }
+
+  @Override
+  public long getNodeKey() {
+    return nodeKey;
+  }
+
+  @Override
+  public void setNodeKey(final long nodeKey) {
+    this.nodeKey = nodeKey;
+  }
+
+  @Override
+  public long getParentKey() {
+    return parentKey;
+  }
+
+  @Override
+  public void setParentKey(final long parentKey) {
+    assert parentKey >= Fixed.NULL_NODE_KEY.getStandardProperty();
+    this.parentKey = parentKey;
+  }
+
+  @Override
+  public long computeHash(BytesOut<?> bytes) {
+    throw new UnsupportedOperationException();
+  }
+
+  @Override
+  public long getHash() {
+    throw new UnsupportedOperationException();
+  }
+
+  @Override
+  public void setHash(final long hash) {
+    throw new UnsupportedOperationException();
+  }
+
+  @Override
+  public int hashCode() {
+    int result = (int) (nodeKey ^ (nodeKey >>> 32));
+    result = 31 * result + typeKey;
+    result = 31 * result + (int) (parentKey ^ (parentKey >>> 32));
+    return result;
+  }
+
+  @Override
+  public boolean equals(final Object otherObj) {
+    if (!(otherObj instanceof final NodeDelegate other))
+      return false;
+
+    return nodeKey == other.nodeKey && typeKey == other.typeKey
+        && parentKey == other.parentKey;
+  }
+
+  @Override
+  public String toString() {
+    return ToStringHelper.of(this)
+                      .add("node key", nodeKey)
+                      .add("parent key", parentKey)
+                      .add("type key", typeKey)
+                      .add("deweyID", sirixDeweyID)
+                      .toString();
+  }
+
+  public int getTypeKey() {
+    return typeKey;
+  }
+
+  @Override
+  public void setTypeKey(final int typeKey) {
+    this.typeKey = typeKey;
+  }
+
+  @Override
+  public boolean hasParent() {
+    return parentKey != Fixed.NULL_NODE_KEY.getStandardProperty();
+  }
+
+  @Override
+  public boolean isSameItem(final @Nullable Node other) {
+    if (other == null) {
+      return false;
+    }
+    return other.getNodeKey() == this.getNodeKey();
+  }
+
+  @Override
+  public int getPreviousRevisionNumber() {
+    return previousRevision;
+  }
+
+  @Override
+  public int getLastModifiedRevisionNumber() {
+    return lastModifiedRevision;
+  }
+
+  @Override
+  public void setPreviousRevision(int previousRevision) {
+    this.previousRevision = previousRevision;
+  }
+
+  @Override
+  public void setLastModifiedRevision(int lastModifiedRevision) {
+    this.lastModifiedRevision = lastModifiedRevision;
+  }
+
+  @Override
+  public void setDeweyID(final SirixDeweyID id) {
+    sirixDeweyID = id;
+    deweyIDData = null;
+  }
+
+  @Override
+  public void setDeweyIDBytes(final byte[] bytes) {
+    this.deweyIDData = bytes;
+    this.sirixDeweyID = null;
+  }
+
+  @Override
+  public SirixDeweyID getDeweyID() {
+    // Double-checked locking for lazy initialization without full synchronization overhead.
+    // The volatile field ensures safe publication of the SirixDeweyID instance.
+    SirixDeweyID result = sirixDeweyID;
+    if (result == null && deweyIDData != null) {
+      synchronized (this) {
+        result = sirixDeweyID;
+        if (result == null) {
+          result = new SirixDeweyID(deweyIDData);
+          sirixDeweyID = result;
+        }
+      }
+    }
+    return result;
+  }
+
+  @Override
+  public byte[] getDeweyIDAsBytes() {
+    if (deweyIDData != null) {
+      return deweyIDData;
+    } else if (sirixDeweyID != null) {
+      deweyIDData = sirixDeweyID.toBytes();
+      return deweyIDData;
+    } else {
+      return null;
+    }
+  }
+}
