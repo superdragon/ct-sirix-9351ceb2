@@ -1,0 +1,71 @@
+{
+  "metadata": {
+    "nodeKey": 1,
+    "hash": "0000000000000000",
+    "type": "ARRAY",
+    "descendantCount": 13,
+    "childCount": 2
+  },
+  "value": [
+    {
+      "metadata": {
+        "nodeKey": 2,
+        "hash": "0000000000000000",
+        "type": "OBJECT",
+        "descendantCount": 7,
+        "childCount": 1
+      },
+      "value": [
+        {
+          "key": "head",
+          "metadata": {
+            "nodeKey": 3,
+            "hash": "0000000000000000",
+            "type": "OBJECT_KEY",
+            "descendantCount": 6
+          },
+          "value": {
+            "metadata": {
+              "nodeKey": 4,
+              "hash": "0000000000000000",
+              "type": "OBJECT",
+              "descendantCount": 5,
+              "childCount": 2
+            },
+            "value": {}
+          }
+        }
+      ]
+    },
+    {
+      "metadata": {
+        "nodeKey": 10,
+        "hash": "0000000000000000",
+        "type": "OBJECT",
+        "descendantCount": 4,
+        "childCount": 1
+      },
+      "value": [
+        {
+          "key": "body",
+          "metadata": {
+            "nodeKey": 11,
+            "hash": "0000000000000000",
+            "type": "OBJECT_KEY",
+            "descendantCount": 3
+          },
+          "value": {
+            "metadata": {
+              "nodeKey": 12,
+              "hash": "0000000000000000",
+              "type": "ARRAY",
+              "descendantCount": 2,
+              "childCount": 2
+            },
+            "value": []
+          }
+        }
+      ]
+    }
+  ]
+}

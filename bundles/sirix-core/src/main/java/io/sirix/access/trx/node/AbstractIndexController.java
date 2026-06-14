@@ -1,0 +1,355 @@
+package io.sirix.access.trx.node;
+
+import io.sirix.api.NodeCursor;
+import io.sirix.api.NodeReadOnlyTrx;
+import io.sirix.api.NodeTrx;
+import io.sirix.api.StorageEngineReader;
+import io.sirix.api.StorageEngineWriter;
+import io.sirix.index.ChangeListener;
+import io.sirix.index.IndexDef;
+import io.sirix.index.IndexType;
+import io.sirix.index.Indexes;
+import io.sirix.index.PathNodeKeyChangeListener;
+import io.sirix.index.SearchMode;
+import io.brackit.query.atomic.Atomic;
+import io.brackit.query.atomic.QNm;
+import io.brackit.query.atomic.Str;
+import io.brackit.query.jdm.DocumentException;
+import io.brackit.query.util.path.Path;
+import io.brackit.query.util.path.PathException;
+import io.brackit.query.util.serialize.SubtreePrinter;
+import org.jspecify.annotations.Nullable;
+import io.sirix.exception.SirixRuntimeException;
+import io.sirix.index.cas.CASFilter;
+import io.sirix.index.cas.CASFilterRange;
+import io.sirix.index.cas.CASIndex;
+import io.sirix.index.name.NameFilter;
+import io.sirix.index.name.NameIndex;
+import io.sirix.index.path.PCRCollector;
+import io.sirix.index.path.PathFilter;
+import io.sirix.index.path.PathIndex;
+import io.sirix.index.path.summary.PathSummaryReader;
+import io.sirix.index.redblacktree.keyvalue.NodeReferences;
+import io.sirix.index.vector.VectorIndex;
+import io.sirix.index.vector.VectorIndexListener;
+import io.sirix.index.vector.VectorSearchResult;
+import io.sirix.node.NodeKind;
+import io.sirix.node.interfaces.immutable.ImmutableNode;
+
+import java.io.OutputStream;
+import java.io.PrintStream;
+import java.util.Collections;
+import java.util.HashSet;
+import java.util.Iterator;
+import java.util.Set;
+
+import static java.util.Objects.requireNonNull;
+
+public abstract class AbstractIndexController<R extends NodeReadOnlyTrx & NodeCursor, W extends NodeTrx & NodeCursor>
+    implements IndexController<R, W> {
+
+  /**
+   * The index types.
+   */
+  protected final Indexes indexes;
+
+  /**
+   * Set of {@link ChangeListener}.
+   */
+  private final Set<ChangeListener> listeners;
+
+  /**
+   * Set of primitive listeners for allocation-conscious hot-path notifications.
+   */
+  private final Set<PathNodeKeyChangeListener> primitiveListeners;
+
+  /**
+   * Used to provide path indexes.
+   */
+  protected final PathIndex<?, ?> pathIndex;
+
+  /**
+   * Used to provide CAS indexes.
+   */
+  protected final CASIndex<?, ?, R> casIndex;
+
+  /**
+   * Used to provide name indexes.
+   */
+  protected final NameIndex<?, ?> nameIndex;
+
+  /**
+   * Used to provide vector indexes (may be null for XML controllers).
+   */
+  protected final @Nullable VectorIndex vectorIndex;
+
+  /**
+   * Cached capabilities for hot-path checks.
+   */
+  private boolean hasPathIndex;
+  private boolean hasCASIndex;
+  private boolean hasNameIndex;
+  private boolean hasVectorIndex;
+
+  /**
+   * Constructor.
+   *
+   * @param indexes the index definitions
+   * @param listeners the set of listeners
+   * @param pathIndex the path index manager
+   * @param casIndex the CAS index manager
+   * @param nameIndex the name index manager
+   * @param vectorIndex the vector index manager (may be null for XML controllers)
+   */
+  public AbstractIndexController(final Indexes indexes, final Set<ChangeListener> listeners,
+      final PathIndex<?, ?> pathIndex, final CASIndex<?, ?, R> casIndex, final NameIndex<?, ?> nameIndex,
+      final @Nullable VectorIndex vectorIndex) {
+    this.indexes = indexes;
+    this.listeners = listeners;
+    this.primitiveListeners = new HashSet<>(listeners.size());
+    for (final ChangeListener listener : listeners) {
+      if (listener instanceof final PathNodeKeyChangeListener primitiveListener) {
+        primitiveListeners.add(primitiveListener);
+      }
+    }
+    this.pathIndex = pathIndex;
+    this.casIndex = casIndex;
+    this.nameIndex = nameIndex;
+    this.vectorIndex = vectorIndex;
+    for (final IndexDef indexDef : indexes.getIndexDefs()) {
+      updateIndexCapability(indexDef.getType());
+    }
+  }
+
+  @Override
+  public boolean containsIndex(final IndexType type) {
+    for (final IndexDef indexDef : indexes.getIndexDefs()) {
+      if (indexDef.getType() == type)
+        return true;
+    }
+    return false;
+  }
+
+  @Override
+  public boolean hasPathIndex() {
+    return hasPathIndex;
+  }
+
+  @Override
+  public boolean hasCASIndex() {
+    return hasCASIndex;
+  }
+
+  @Override
+  public boolean hasNameIndex() {
+    return hasNameIndex;
+  }
+
+  @Override
+  public boolean hasVectorIndex() {
+    return hasVectorIndex;
+  }
+
+  @Override
+  public VectorSearchResult searchVectorIndex(final StorageEngineReader storageEngineReader,
+      final IndexDef indexDef, final float[] query, final int k) {
+    if (vectorIndex == null) {
+      throw new IllegalStateException("This document does not support vector indexes.");
+    }
+    return vectorIndex.searchKnn(storageEngineReader, indexDef, query, k);
+  }
+
+  @Override
+  public VectorSearchResult searchVectorIndex(final StorageEngineReader storageEngineReader,
+      final IndexDef indexDef, final float[] query, final int k, final int efSearch) {
+    if (vectorIndex == null) {
+      throw new IllegalStateException("This document does not support vector indexes.");
+    }
+    return vectorIndex.searchKnn(storageEngineReader, indexDef, query, k, efSearch);
+  }
+
+  @Override
+  public void deleteVectorEntry(final StorageEngineWriter storageEngineWriter,
+      final IndexDef indexDef, final long hnswNodeKey) {
+    if (vectorIndex == null) {
+      throw new IllegalStateException("This document does not support vector indexes.");
+    }
+    vectorIndex.deleteVector(storageEngineWriter, indexDef, hnswNodeKey);
+  }
+
+  @Override
+  public Indexes getIndexes() {
+    return indexes;
+  }
+
+  @Override
+  public void serialize(final OutputStream out) {
+    try {
+      final SubtreePrinter serializer = new SubtreePrinter(new PrintStream(requireNonNull(out)));
+      serializer.print(indexes.materialize());
+      serializer.end();
+    } catch (final DocumentException e) {
+      throw new SirixRuntimeException(e);
+    }
+  }
+
+  @Override
+  public void notifyChange(final ChangeType type, final ImmutableNode node, final long pathNodeKey) {
+    if (listeners.isEmpty()) {
+      return;
+    }
+    for (final ChangeListener listener : listeners) {
+      listener.listen(type, node, pathNodeKey);
+    }
+  }
+
+  @Override
+  public void notifyChange(final ChangeType type, final long nodeKey, final NodeKind nodeKind, final long pathNodeKey,
+      final @Nullable QNm name, final @Nullable Str value) {
+    if (primitiveListeners.isEmpty()) {
+      return;
+    }
+    for (final PathNodeKeyChangeListener primitiveListener : primitiveListeners) {
+      primitiveListener.listen(type, nodeKey, nodeKind, pathNodeKey, name, value);
+    }
+  }
+
+  @Override
+  public IndexController<R, W> createIndexListeners(final Set<IndexDef> indexDefs, final W nodeWriteTrx) {
+    requireNonNull(nodeWriteTrx);
+    // Save for upcoming modifications.
+    for (final IndexDef indexDef : indexDefs) {
+      indexes.add(indexDef);
+      updateIndexCapability(indexDef.getType());
+      switch (indexDef.getType()) {
+        case PATH ->
+          addListener(createPathIndexListener(nodeWriteTrx.getStorageEngineWriter(), nodeWriteTrx.getPathSummary(), indexDef));
+        case CAS ->
+          addListener(createCASIndexListener(nodeWriteTrx.getStorageEngineWriter(), nodeWriteTrx.getPathSummary(), indexDef));
+        case NAME -> addListener(createNameIndexListener(nodeWriteTrx.getStorageEngineWriter(), indexDef));
+        case VECTOR -> addListener(new VectorIndexListener(indexDef));
+        default -> {
+        }
+      }
+    }
+
+    return this;
+  }
+
+  @Override
+  public void clearChangeListeners() {
+    listeners.clear();
+    primitiveListeners.clear();
+  }
+
+  private void updateIndexCapability(final IndexType type) {
+    switch (type) {
+      case PATH -> hasPathIndex = true;
+      case CAS -> hasCASIndex = true;
+      case NAME -> hasNameIndex = true;
+      case VECTOR -> hasVectorIndex = true;
+      default -> {
+      }
+    }
+  }
+
+  private void addListener(final ChangeListener listener) {
+    listeners.add(listener);
+    if (listener instanceof final PathNodeKeyChangeListener primitiveListener) {
+      primitiveListeners.add(primitiveListener);
+    } else {
+      throw new IllegalStateException(
+          "Listener does not support primitive change events: " + listener.getClass().getName());
+    }
+  }
+
+  private ChangeListener createPathIndexListener(final StorageEngineWriter storageEngineWriter,
+      final PathSummaryReader pathSummaryReader, final IndexDef indexDef) {
+    return pathIndex.createListener(storageEngineWriter, pathSummaryReader, indexDef);
+  }
+
+  private ChangeListener createCASIndexListener(final StorageEngineWriter storageEngineWriter,
+      final PathSummaryReader pathSummaryReader, final IndexDef indexDef) {
+    return casIndex.createListener(storageEngineWriter, pathSummaryReader, indexDef);
+  }
+
+  private ChangeListener createNameIndexListener(final StorageEngineWriter storageEngineWriter, final IndexDef indexDef) {
+    return nameIndex.createListener(storageEngineWriter, indexDef);
+  }
+
+  @Override
+  public NameFilter createNameFilter(final Set<String> names) {
+    final Set<QNm> includes = new HashSet<>(names.size());
+    for (final String name : names) {
+      // TODO: Prefix/NspURI
+      includes.add(new QNm(name));
+    }
+    return new NameFilter(includes, Collections.emptySet());
+  }
+
+  @Override
+  public CASFilter createCASFilter(final Set<String> stringPaths, final Atomic key, final SearchMode mode,
+      final PCRCollector pcrCollector) throws PathException {
+    final Set<Path<QNm>> paths = new HashSet<>(stringPaths.size());
+    if (!stringPaths.isEmpty()) {
+      for (final String path : stringPaths) {
+        paths.add(parsePath(path));
+      }
+    }
+    return new CASFilter(paths, key, mode, pcrCollector);
+  }
+
+  protected abstract Path<QNm> parsePath(String path);
+
+  @Override
+  public CASFilterRange createCASFilterRange(final Set<String> thePaths, final Atomic min, final Atomic max,
+      final boolean incMin, final boolean incMax, final PCRCollector pcrCollector) throws PathException {
+    final Set<Path<QNm>> paths = new HashSet<>(thePaths.size());
+    if (!thePaths.isEmpty()) {
+      for (final String path : thePaths) {
+        paths.add(parsePath(path));
+      }
+    }
+    return new CASFilterRange(paths, min, max, incMin, incMax, pcrCollector);
+  }
+
+  @Override
+  public Iterator<NodeReferences> openPathIndex(final StorageEngineReader storageEngineReader, final IndexDef indexDef,
+      final PathFilter filter) {
+    if (pathIndex == null) {
+      throw new IllegalStateException("This document does not support path indexes.");
+    }
+
+    return pathIndex.openIndex(storageEngineReader, indexDef, filter);
+  }
+
+  @Override
+  public Iterator<NodeReferences> openNameIndex(final StorageEngineReader storageEngineReader, final IndexDef indexDef,
+      final NameFilter filter) {
+    if (nameIndex == null) {
+      throw new IllegalStateException("This document does not support name indexes.");
+    }
+
+    return nameIndex.openIndex(storageEngineReader, indexDef, filter);
+  }
+
+  @Override
+  public Iterator<NodeReferences> openCASIndex(final StorageEngineReader storageEngineReader, final IndexDef indexDef,
+      final CASFilter filter) {
+    if (casIndex == null) {
+      throw new IllegalStateException("This document does not support CAS indexes.");
+    }
+
+    return casIndex.openIndex(storageEngineReader, indexDef, filter);
+  }
+
+  @Override
+  public Iterator<NodeReferences> openCASIndex(final StorageEngineReader storageEngineReader, final IndexDef indexDef,
+      final CASFilterRange filter) {
+    if (casIndex == null) {
+      throw new IllegalStateException("This document does not support path indexes.");
+    }
+
+    return casIndex.openIndex(storageEngineReader, indexDef, filter);
+  }
+}

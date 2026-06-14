@@ -1,0 +1,335 @@
+package io.sirix.io;
+
+import io.sirix.access.ResourceConfiguration;
+import io.sirix.exception.SirixCorruptionException;
+import io.sirix.exception.SirixIOException;
+import io.sirix.io.bytepipe.ByteHandler;
+import io.sirix.node.MemorySegmentBytesIn;
+import io.sirix.page.PagePersister;
+import io.sirix.page.PageReference;
+import io.sirix.page.SerializationType;
+import io.sirix.page.UberPage;
+import io.sirix.page.interfaces.Page;
+import io.sirix.node.Bytes;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+import java.io.ByteArrayInputStream;
+import java.io.IOException;
+import java.lang.foreign.MemorySegment;
+
+import static io.sirix.page.PageUtils.fixupPageReferenceIds;
+
+public abstract class AbstractReader implements Reader {
+
+  protected final ByteHandler byteHandler;
+
+  /**
+   * The type of data to serialize.
+   */
+  protected final SerializationType type;
+
+  /**
+   * Used to serialize/deserialze pages.
+   */
+  protected final PagePersister pagePersister;
+
+  private static final Logger LOGGER = LoggerFactory.getLogger(AbstractReader.class);
+
+  public AbstractReader(ByteHandler byteHandler, PagePersister pagePersister, SerializationType type) {
+    this.byteHandler = byteHandler;
+    this.pagePersister = pagePersister;
+    this.type = type;
+  }
+
+  /**
+   * Verify page checksum for non-KeyValueLeafPage pages.
+   * 
+   * <p>
+   * For non-KVLP pages, the hash is computed on compressed bytes, so verification happens BEFORE
+   * decompression. For KVLP pages, verification must happen after decompression (handled in PageKind
+   * deserialization).
+   * </p>
+   *
+   * @param compressedData the compressed page data
+   * @param reference the page reference containing expected hash
+   * @param resourceConfig the resource configuration (for checking if verification is enabled)
+   * @throws SirixCorruptionException if checksum mismatch is detected
+   */
+  protected void verifyChecksumIfNeeded(byte[] compressedData, PageReference reference,
+      ResourceConfiguration resourceConfig) {
+    if (resourceConfig == null || !resourceConfig.verifyChecksumsOnRead) {
+      return; // Verification disabled or no config
+    }
+
+    byte[] expectedHash = reference.getHash();
+    if (expectedHash == null || expectedHash.length == 0) {
+      return; // No hash to verify
+    }
+
+    // All page types use hash computed on compressed data
+    HashAlgorithm hashAlgorithm = resourceConfig.hashAlgorithm;
+    if (!PageHasher.verify(compressedData, expectedHash, hashAlgorithm)) {
+      byte[] actualHash = PageHasher.computeActualHash(compressedData, hashAlgorithm);
+      throw new SirixCorruptionException(reference.getKey(), "compressed", expectedHash, actualHash);
+    }
+
+    if (LOGGER.isTraceEnabled()) {
+      LOGGER.trace("Checksum verified for page at key {}", reference.getKey());
+    }
+  }
+
+  /**
+   * Verify page checksum using MemorySegment (zero-copy for native segments).
+   *
+   * @param compressedSegment the compressed page data as MemorySegment
+   * @param reference the page reference containing expected hash
+   * @param resourceConfig the resource configuration
+   * @throws SirixCorruptionException if checksum mismatch is detected
+   */
+  protected void verifyChecksumIfNeeded(MemorySegment compressedSegment, PageReference reference,
+      ResourceConfiguration resourceConfig) {
+    if (resourceConfig == null || !resourceConfig.verifyChecksumsOnRead) {
+      return;
+    }
+
+    byte[] expectedHash = reference.getHash();
+    if (expectedHash == null || expectedHash.length == 0) {
+      return;
+    }
+
+    // All page types use hash computed on compressed data (zero-copy for native segments)
+    HashAlgorithm hashAlgorithm = resourceConfig.hashAlgorithm;
+    if (!PageHasher.verify(compressedSegment, expectedHash, hashAlgorithm)) {
+      byte[] actualHash = PageHasher.computeActualHash(compressedSegment, hashAlgorithm);
+      throw new SirixCorruptionException(reference.getKey(), "compressed", expectedHash, actualHash);
+    }
+
+    if (LOGGER.isTraceEnabled()) {
+      LOGGER.trace("Checksum verified for page at key {}", reference.getKey());
+    }
+  }
+
+  /**
+   * Build the synthetic {@link PageReference} used to integrity-check a RevisionRootPage body on
+   * the {@code readRevisionRootPage} path (which has no real parent reference). The stored page
+   * hash is a {@code long} read from the revisions record; it is converted to the SAME canonical
+   * 8-byte form the writer produced ({@link HashAlgorithm#longToBytes(long)} — big-endian, exactly
+   * what {@code PageHasher.compute} emits) so {@link #verifyChecksumIfNeeded} compares like for
+   * like, independent of the little-endian way the record stores it.
+   *
+   * <p>This is the single place both readers (FileChannel + MemoryMapped) build the reference, so
+   * the byte-order contract can never diverge between them. A {@code storedPageHash} of {@code 0}
+   * (legacy beta1 record, or a backend that does not persist page bytes) yields a reference with no
+   * hash, which {@link #verifyChecksumIfNeeded} treats as "nothing to verify".
+   *
+   * @param dataFileOffset the RevisionRootPage offset (becomes the reference key, for error msgs)
+   * @param storedPageHash the record's hash field ({@code 0} = no hash / legacy)
+   * @return a reference carrying the canonical hash bytes, or no hash when {@code storedPageHash == 0}
+   */
+  protected static PageReference revisionRootReference(final long dataFileOffset, final long storedPageHash) {
+    final PageReference reference = new PageReference();
+    reference.setKey(dataFileOffset);
+    if (storedPageHash != 0L) {
+      reference.setHash(HashAlgorithm.longToBytes(storedPageHash));
+    }
+    return reference;
+  }
+
+  public Page deserialize(ResourceConfiguration resourceConfiguration, byte[] page) throws IOException {
+    return deserialize(resourceConfiguration, page, null);
+  }
+
+  /**
+   * Deserialize page with optional KVLP checksum verification.
+   * 
+   * @param resourceConfiguration resource configuration
+   * @param page compressed page data
+   * @param reference page reference for KVLP hash verification (may be null)
+   * @return deserialized page
+   * @throws IOException if deserialization fails
+   * @throws SirixCorruptionException if KVLP checksum verification fails
+   */
+  public Page deserialize(ResourceConfiguration resourceConfiguration, byte[] page, PageReference reference)
+      throws IOException {
+    // Use MemorySegment path if supported (zero-copy decompression)
+    if (byteHandler.supportsMemorySegments()) {
+      MemorySegment segment = MemorySegment.ofArray(page);
+      return deserializeFromSegment(resourceConfiguration, segment, reference);
+    }
+
+    // Fallback to stream-based approach for non-MemorySegment ByteHandlers
+    byte[] decompressedBytes;
+    try (final var inputStream = byteHandler.deserialize(new ByteArrayInputStream(page))) {
+      decompressedBytes = inputStream.readAllBytes();
+    }
+
+    // Zero-copy wrap: MemorySegment backed directly by the byte array
+    final var deserializedPage =
+        pagePersister.deserializePage(resourceConfiguration, Bytes.wrapForRead(decompressedBytes), type);
+
+    // CRITICAL: Set database and resource IDs on all PageReferences in the deserialized page.
+    // This follows PostgreSQL pattern where BufferTag context (tablespace, database, relation)
+    // is combined with on-disk block numbers when pages are read.
+    if (resourceConfiguration != null) {
+      fixupPageReferenceIds(deserializedPage, resourceConfiguration.getDatabaseId(), resourceConfiguration.getID());
+    }
+
+    return deserializedPage;
+  }
+
+  /**
+   * Zero-copy deserialization using MemorySegments with Loom-friendly buffer pooling.
+   * 
+   * <p>
+   * Uses the scoped decompression API to ensure decompression buffers are returned to the pool after
+   * deserialization completes. This bounds memory usage by pool size (typically 2×CPU cores) rather
+   * than thread count.
+   * 
+   * <p>
+   * For KeyValueLeafPages, the page may take ownership of the decompression buffer via
+   * {@link ByteHandler.DecompressionResult#transferOwnership()}, enabling true zero-copy where the
+   * decompressed data becomes the page's slotMemory directly.
+   *
+   * @param resourceConfiguration resource configuration
+   * @param compressedPage compressed page data
+   * @return deserialized page
+   * @throws IOException if deserialization fails
+   */
+  public Page deserializeFromSegment(ResourceConfiguration resourceConfiguration, MemorySegment compressedPage)
+      throws IOException {
+    return deserializeFromSegment(resourceConfiguration, compressedPage, null);
+  }
+
+  /**
+   * Zero-copy deserialization with optional KVLP checksum verification.
+   *
+   * @param resourceConfiguration resource configuration
+   * @param compressedPage compressed page data
+   * @param reference page reference for KVLP hash verification (may be null)
+   * @return deserialized page
+   * @throws IOException if deserialization fails
+   * @throws SirixCorruptionException if KVLP checksum verification fails
+   */
+  public Page deserializeFromSegment(ResourceConfiguration resourceConfiguration, MemorySegment compressedPage,
+      PageReference reference) throws IOException {
+    if (!byteHandler.supportsMemorySegments()) {
+      throw new UnsupportedOperationException("ByteHandler does not support MemorySegment operations");
+    }
+
+    // Decompress - ownership may be transferred to page for zero-copy
+    var decompressionResult = byteHandler.decompressScoped(compressedPage);
+
+    try {
+      MemorySegment uncompressedSegment = decompressionResult.segment();
+
+      // Pass DecompressionResult to enable zero-copy for KeyValueLeafPages
+      Page deserializedPage = pagePersister.deserializePage(resourceConfiguration,
+          new MemorySegmentBytesIn(uncompressedSegment), type, decompressionResult // For zero-copy ownership transfer
+      );
+
+      // CRITICAL: Set database and resource IDs on all PageReferences in the deserialized page
+      if (resourceConfiguration != null) {
+        fixupPageReferenceIds(deserializedPage, resourceConfiguration.getDatabaseId(), resourceConfiguration.getID());
+      }
+
+      return deserializedPage;
+    } finally {
+      // Only release if ownership wasn't transferred (for non-KVLP pages or fallback path)
+      // The close() method checks ownershipTransferred internally
+      decompressionResult.close();
+    }
+  }
+
+  @Override
+  public PageReference readUberPageReference() {
+    try {
+      return readVerifiedBeacon(IOStorage.PRIMARY_BEACON_OFFSET);
+    } catch (final Exception primaryException) {
+      LOGGER.warn("Primary UberPage beacon at offset {} is corrupt, attempting secondary beacon at offset {}",
+          IOStorage.PRIMARY_BEACON_OFFSET, IOStorage.SECONDARY_BEACON_OFFSET, primaryException);
+
+      try {
+        final PageReference ref = readVerifiedBeacon(IOStorage.SECONDARY_BEACON_OFFSET);
+        LOGGER.info("Successfully recovered UberPage from secondary beacon at offset {}",
+            IOStorage.SECONDARY_BEACON_OFFSET);
+        return ref;
+      } catch (final Exception secondaryException) {
+        LOGGER.error("Both UberPage beacons are corrupt — unrecoverable");
+        primaryException.addSuppressed(secondaryException);
+        // Rethrowing the primary's exception as-is buried the fact that BOTH copies failed —
+        // wrap with a headline stating it, keeping the primary as cause (secondary suppressed).
+        throw new SirixIOException(
+            "Both UberPage beacon copies are corrupt — unrecoverable (primary: " + primaryException.getMessage()
+                + "; secondary: " + secondaryException.getMessage() + ")", primaryException);
+      }
+    }
+  }
+
+  /**
+   * Reads, integrity-checks, and deserializes one uber beacon slot:
+   * {@code [u32 len][payload][u64 xxh3]}. The beacons have no parent reference to carry a page
+   * hash, so before this trailer existed "valid" meant "deserialization didn't throw" — about
+   * three effective bytes of validation on the root of the whole resource.
+   */
+  private PageReference readVerifiedBeacon(final long offset) {
+    final java.nio.ByteBuffer slot = readBeaconSlot(offset);
+    // A data file truncated inside the first 4 beacon bytes must fail like every other corrupt
+    // slot, not with a raw BufferUnderflowException from getInt().
+    if (slot.remaining() < Integer.BYTES) {
+      throw new SirixIOException("Truncated beacon slot at offset " + offset);
+    }
+    // The length prefix is written through the buffered page writer (platform byte order, like
+    // every page record's prefix — the superblock's endianness check gates foreign hosts).
+    slot.order(java.nio.ByteOrder.nativeOrder());
+    final int len = slot.getInt();
+    if (len <= 0 || len > IOStorage.BEACON_SLOT_BYTES - Integer.BYTES - Long.BYTES) {
+      throw new SirixIOException("Implausible beacon length " + len + " at offset " + offset);
+    }
+    if (slot.remaining() < len + Long.BYTES) {
+      throw new SirixIOException("Truncated beacon slot at offset " + offset);
+    }
+    final byte[] payload = new byte[len];
+    slot.get(payload);
+    final byte[] storedHash = new byte[Long.BYTES];
+    slot.get(storedHash);
+    // Same canonical byte form the writer emits (PageHasher) — no byte-order ambiguity.
+    final byte[] actualHash = PageHasher.compute(payload);
+    if (!java.util.Arrays.equals(storedHash, actualHash)) {
+      throw new SirixIOException("Beacon checksum mismatch at offset " + offset
+          + " — torn or corrupted uber-page copy");
+    }
+    try {
+      final PageReference ref = new PageReference();
+      ref.setKey(offset);
+      final UberPage page = (UberPage) deserialize(null, payload, ref);
+      ref.setPage(page);
+      return ref;
+    } catch (final java.io.IOException e) {
+      throw new SirixIOException(e);
+    }
+  }
+
+  /**
+   * Reads (at least) the {@code [u32 len][payload][u64 xxh3]} prefix of the beacon slot at the
+   * given offset. Implementations may return the whole {@link IOStorage#BEACON_SLOT_BYTES} slot.
+   */
+  protected abstract java.nio.ByteBuffer readBeaconSlot(long offset);
+
+  /**
+   * The revision number advertised by the beacon slot at the given offset, or {@code -1} when
+   * the slot is torn/corrupt/absent. Crash-recovery truncation uses this to detect (and repair)
+   * a slot left advertising a revision the truncation just removed.
+   */
+  public final int beaconRevisionOrMinusOne(final long offset) {
+    try {
+      return ((UberPage) readVerifiedBeacon(offset).getPage()).getRevisionNumber();
+    } catch (final RuntimeException e) {
+      return -1;
+    }
+  }
+
+  public ByteHandler getByteHandler() {
+    return byteHandler;
+  }
+}

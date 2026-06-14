@@ -1,0 +1,1466 @@
+/*
+ * Copyright (c) 2023, Sirix Contributors
+ *
+ * All rights reserved.
+ *
+ * Redistribution and use in source and binary forms, with or without
+ * modification, are permitted provided that the following conditions are met:
+ *     * Redistributions of source code must retain the above copyright
+ *       notice, this list of conditions and the following disclaimer.
+ *     * Redistributions in binary form must reproduce the above copyright
+ *       notice, this list of conditions and the following disclaimer in the
+ *       documentation and/or other materials provided with the distribution.
+ *     * Neither the name of the <organization> nor the
+ *       names of its contributors may be used to endorse or promote products
+ *       derived from this software without specific prior written permission.
+ *
+ * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND
+ * ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
+ * WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+ * DISCLAIMED. IN NO EVENT SHALL <COPYRIGHT HOLDER> BE LIABLE FOR ANY
+ * DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES
+ * (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
+ * LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND
+ * ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+ * (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
+ * SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+ */
+
+package io.sirix.access;
+
+import io.sirix.utils.ToStringHelper;
+import com.google.gson.stream.JsonReader;
+import com.google.gson.stream.JsonWriter;
+import io.sirix.BinaryEncodingVersion;
+import io.sirix.access.trx.node.HashType;
+import io.sirix.exception.SirixIOException;
+import io.sirix.io.HashAlgorithm;
+import io.sirix.io.StorageType;
+import io.sirix.io.bytepipe.ByteHandler;
+import io.sirix.io.bytepipe.ByteHandlerKind;
+import io.sirix.io.bytepipe.ByteHandlerPipeline;
+import io.sirix.io.bytepipe.FFILz4Compressor;
+import io.sirix.node.NodeSerializerImpl;
+import io.sirix.node.interfaces.RecordSerializer;
+import io.sirix.settings.StringCompressionType;
+import io.sirix.settings.VersioningType;
+import net.openhft.hashing.LongHashFunction;
+
+import java.io.FileReader;
+import java.io.FileWriter;
+import java.io.IOException;
+import java.lang.reflect.Constructor;
+import java.lang.reflect.InvocationTargetException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.Paths;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Objects;
+
+import static io.sirix.utils.Preconditions.checkArgument;
+import static java.util.Objects.requireNonNull;
+
+/**
+ * Holds the settings for a resource which acts as a base for session that can not change. This
+ * includes all settings which are persistent. Each {@link ResourceConfiguration} is furthermore
+ * bound to one fixed database denoted by a related {@link DatabaseConfiguration}.
+ *
+ * @author Sebastian Graf, University of Konstanz
+ * @author Johannes Lichtenberger
+ */
+public final class ResourceConfiguration {
+
+  /**
+   * Paths in a resource. Each resource has the same folder layout.
+   */
+  public enum ResourcePaths {
+
+    /**
+     * Folder for storage of data.
+     */
+    DATA(Paths.get("data"), true),
+
+    /**
+     * Folder for the transaction log.
+     */
+    TRANSACTION_INTENT_LOG(Paths.get("log"), true),
+
+    /**
+     * File to store the resource settings.
+     */
+    CONFIG_BINARY(Paths.get("ressetting.obj"), false),
+
+    /**
+     * File to store index definitions.
+     */
+    INDEXES(Paths.get("indexes"), true),
+
+    /**
+     * Folder to store the encryption key.
+     */
+    ENCRYPTION_KEY(Paths.get("encryption"), true),
+
+    /**
+     * Folder to store the update operations.
+     */
+    UPDATE_OPERATIONS(Paths.get("update-operations"), true);
+
+    /**
+     * Location of the file.
+     */
+    private final Path path;
+
+    /**
+     * Is the location a folder or no?
+     */
+    private final boolean isFolder;
+
+    /**
+     * Constructor.
+     *
+     * @param path the path
+     * @param isFolder determines if the path denotes a filer or not
+     */
+    ResourcePaths(final Path path, final boolean isFolder) {
+      this.path = path;
+      this.isFolder = isFolder;
+    }
+
+    /**
+     * Getting the path.
+     *
+     * @return the path
+     */
+    public Path getPath() {
+      return path;
+    }
+
+    /**
+     * Check if file is denoted as folder or not.
+     *
+     * @return {@code true} if file is a folder, {@code false} otherwise
+     */
+    public boolean isFolder() {
+      return isFolder;
+    }
+
+    /**
+     * Checking a structure in a folder to be equal with the data in this enum.
+     *
+     * @param file to be checked
+     * @return -1 if less folders are there, 0 if the structure is equal to the one expected, 1 if the
+     *         structure has more folders
+     * @throws NullPointerException if {@code file} is {@code null}
+     */
+    public static int compareStructure(final Path file) {
+      int existing = 0;
+      for (final ResourcePaths paths : values()) {
+        final Path currentFile = file.resolve(paths.getPath());
+        if (Files.exists(currentFile)) {
+          existing++;
+        }
+      }
+      return existing - values().length;
+    }
+  }
+
+  // FIXED STANDARD FIELDS
+  /**
+   * Standard storage.
+   */
+  private static final StorageType STORAGE = StorageType.FILE_CHANNEL;
+  // OS.isWindows() ? StorageType.FILE_CHANNEL : OS.is64Bit() ? StorageType.MEMORY_MAPPED :
+  // StorageType.FILE_CHANNEL;
+
+  /**
+   * Standard versioning approach.
+   */
+  private static final VersioningType VERSIONING = VersioningType.SLIDING_SNAPSHOT;
+
+  /**
+   * Type of hashing. Default is {@link HashType#ROLLING} (incremental Merkle-tree
+   * hash maintained on structural mutations). Override at JVM level via
+   * {@code -Dsirix.hashType=NONE} when you want to elide per-record hash bytes
+   * entirely (bench workloads); legacy tests rely on the ROLLING default.
+   *
+   * <p>The per-record hash field is stored as a signed-varint (1 byte for hash=0,
+   * up to 10 for a real 64-bit ROLLING hash) — when the resource is configured
+   * {@code HashType.NONE} the bench writer pays only 1 byte per record for the
+   * field, vs. 8 bytes under the previous fixed-width layout.
+   */
+  private static final HashType HASH_TYPE =
+      HashType.fromString(System.getProperty("sirix.hashType", "ROLLING"));
+
+  /**
+   * Versions to restore.
+   */
+  private static final int VERSIONS_TO_RESTORE = 3;
+
+  /**
+   * Serializer for records.
+   */
+  private static final RecordSerializer NODE_SERIALIZER = new NodeSerializerImpl();
+
+  /**
+   * The current binary encoding version. Single version (V0) — the on-disk
+   * format includes a version byte to reserve room for future bumps, but
+   * there are no alternative encodings to select at runtime.
+   */
+  public static final BinaryEncodingVersion BINARY_ENCODING_VERSION = BinaryEncodingVersion.V0;
+
+  // END FIXED STANDARD FIELDS
+
+  // MEMBERS FOR FIXED FIELDS
+  /**
+   * Type of Storage (File, BerkeleyDB).
+   */
+  public final StorageType storageType;
+
+  /**
+   * Kind of revisioning (Full, Incremental, Differential).
+   */
+  public final VersioningType versioningType;
+
+  /**
+   * Kind of integrity hash (rolling, postorder).
+   */
+  public final HashType hashType;
+
+  /**
+   * Number of revisions to restore a complete set of data.
+   */
+  public final int maxNumberOfRevisionsToRestore;
+
+  /**
+   * Byte handler pipeline.
+   */
+  public final ByteHandlerPipeline byteHandlePipeline;
+
+  /**
+   * Path for the resource to be associated.
+   */
+  public Path resourcePath;
+
+  /**
+   * DatabaseConfiguration for this {@link ResourceConfiguration}.
+   */
+  private DatabaseConfiguration databaseConfig;
+
+  /**
+   * Determines if text-compression should be used or not (default is true).
+   */
+  public final boolean useTextCompression;
+
+  /**
+   * Determines if a path summary should be build and kept up to date or not.
+   */
+  public final boolean withPathSummary;
+
+  /**
+   * Determines if per-path value statistics (count, nullCount, sum, min, max, HLL) are
+   * maintained on the PathSummary nodes. Requires {@link #withPathSummary} to be true.
+   * When enabled, aggregate queries over unfiltered paths ({@code sum/avg/min/max},
+   * {@code countDistinct}) can short-circuit via the PathSummary without scanning data
+   * pages — typically microseconds instead of seconds.
+   */
+  public final boolean withPathStatistics;
+
+  /**
+   * Selects the hash/descendant-count maintenance mode for AUTO-COMMITTING bulk inserts.
+   *
+   * <p>{@code false} (default): incremental per-insert adaptation — the upstream behavior.
+   * Correct for imports that fit within the first auto-commit epoch ({@code maxNodes}); for
+   * larger imports, nodes inserted after the first intermediate commit are unmaintained
+   * (hash 0, descendant counts missing from ancestors).
+   *
+   * <p>{@code true}: per-insert adaptation is skipped uniformly and ONE postorder repair runs
+   * over the entire imported subtree at the end — correct for any import size, at the cost of
+   * a full subtree walk after the import (which for large files can rival the import itself).
+   *
+   * <p>Non-auto-committing bulk inserts always repair at the end (single-trx scope).
+   */
+  public final boolean repairBulkInsertHashes;
+
+  /**
+   * Persistents records / commonly nodes.
+   */
+  public final RecordSerializer recordPersister;
+
+  /**
+   * Unique ID.
+   */
+  private long id;
+
+  /**
+   * Determines if dewey IDs are generated and stored or not.
+   */
+  public final boolean areDeweyIDsStored;
+
+  /**
+   * The distance between sibling DeweyIDs when generating new IDs.
+   * 
+   * <p>
+   * Larger values (e.g., 64, 128) are better for high-insert workloads as they reduce the chance of
+   * needing to overflow into deeper levels. Smaller values (e.g., 8, 16) result in more compact
+   * DeweyIDs for read-mostly workloads.
+   * </p>
+   * 
+   * <p>
+   * Default is 16, which provides a good balance for mixed workloads.
+   * </p>
+   */
+  public final int deweyIdSiblingDistance;
+
+  /**
+   * The hash function used for hashing nodes.
+   */
+  public final LongHashFunction nodeHashFunction;
+
+  /**
+   * The name of the resource.
+   */
+  private final String resourceName;
+
+  /**
+   * Determines whether resource child count should be tracked
+   */
+  private final boolean storeChildCount;
+
+  /**
+   * Determines if diffs are going to be stored or not.
+   */
+  private final boolean storeDiffs;
+
+  /**
+   * Determines if custom commit timestamps should be stored or not.
+   */
+  private final boolean customCommitTimestamps;
+
+  /**
+   * Store the full node history of each record.
+   */
+  private final boolean storeNodeHistory;
+
+  /**
+   * Binary encoding version of storage.
+   */
+  private final BinaryEncodingVersion binaryVersion;
+
+  /**
+   * String compression type for string-containing nodes.
+   */
+  public final StringCompressionType stringCompressionType;
+
+  /**
+   * Backend type for secondary indexes (PATH, CAS, NAME).
+   * 
+   * <p>
+   * Determines whether indexes use the traditional Red-Black Tree implementation or the newer
+   * Height-Optimized Trie (HOT) implementation.
+   * </p>
+   */
+  public final IndexBackendType indexBackendType;
+
+  /**
+   * Whether to verify page checksums on read operations.
+   * 
+   * <p>
+   * When enabled, each page read from storage is verified against its stored XXH3 hash to detect
+   * corruption. Uses zero-copy verification for native memory segments (~15 GB/s throughput).
+   * </p>
+   * 
+   * <p>
+   * Default is {@code true} for data integrity. Disable only if benchmarking.
+   * </p>
+   */
+  public final boolean verifyChecksumsOnRead;
+
+  /**
+   * The hash algorithm used for page checksums.
+   *
+   * <p>
+   * Default is {@link HashAlgorithm#XXH3}, which provides ~15 GB/s throughput. The algorithm can be
+   * changed for future extensibility, though changing it requires re-writing all pages.
+   * </p>
+   */
+  public final HashAlgorithm hashAlgorithm;
+
+  /**
+   * Configuration for valid time support in bitemporal queries.
+   *
+   * <p>
+   * When set, this enables first-class valid time support, allowing optimized bitemporal queries
+   * using functions like jn:valid-at() and jn:open-bitemporal().
+   * </p>
+   *
+   * <p>
+   * The configuration specifies which JSON paths hold the validFrom and validTo timestamps for valid
+   * time intervals.
+   * </p>
+   */
+  public final ValidTimeConfig validTimeConfig;
+
+  // END MEMBERS FOR FIXED FIELDS
+
+  /**
+   * Get a new builder instance.
+   *
+   * @param resource the name of the resource
+   * @return {@link Builder} instance
+   * @throws NullPointerException if {@code resource} or {@code config} is {@code null}
+   */
+  public static Builder newBuilder(final String resource) {
+    return new Builder(resource);
+  }
+
+  /**
+   * Convenience constructor using the standard settings.
+   *
+   * @param builder {@link Builder} reference
+   */
+  private ResourceConfiguration(final ResourceConfiguration.Builder builder) {
+    storageType = builder.type;
+    byteHandlePipeline = builder.byteHandler;
+    versioningType = builder.revisionKind;
+    hashType = builder.hashType;
+    maxNumberOfRevisionsToRestore = builder.maxNumberOfRevisionsToRestore;
+    useTextCompression = builder.useTextCompression;
+    withPathSummary = builder.pathSummary;
+    withPathStatistics = builder.pathStatistics;
+    repairBulkInsertHashes = builder.repairBulkInsertHashes;
+    areDeweyIDsStored = builder.useDeweyIDs;
+    deweyIdSiblingDistance = builder.deweyIdSiblingDistance;
+    recordPersister = builder.persistenter;
+    resourceName = builder.resource;
+    nodeHashFunction = builder.hashFunction;
+    storeChildCount = builder.storeChildCount;
+    storeDiffs = builder.storeDiffs;
+    customCommitTimestamps = builder.customCommitTimestamps;
+    storeNodeHistory = builder.storeNodeHistory;
+    binaryVersion = builder.binaryEncodingVersion;
+    stringCompressionType = builder.stringCompressionType;
+    indexBackendType = builder.indexBackendType;
+    verifyChecksumsOnRead = builder.verifyChecksumsOnRead;
+    hashAlgorithm = builder.hashAlgorithm;
+    validTimeConfig = builder.validTimeConfig;
+  }
+
+  public BinaryEncodingVersion getBinaryEncodingVersion() {
+    return binaryVersion;
+  }
+
+  public boolean customCommitTimestamps() {
+    return customCommitTimestamps;
+  }
+
+  ResourceConfiguration setDatabaseConfiguration(final DatabaseConfiguration config) {
+    databaseConfig = requireNonNull(config);
+    resourcePath = databaseConfig.getDatabaseFile()
+                                 .resolve(DatabaseConfiguration.DatabasePaths.DATA.getFile())
+                                 .resolve(resourceName);
+    return this;
+  }
+
+  /**
+   * Set a unique ID.
+   *
+   * @param id the ID to set
+   * @return this instance
+   */
+  public ResourceConfiguration setID(final long id) {
+    checkArgument(id >= 0, "The ID must be >= 0!");
+    this.id = id;
+    return this;
+  }
+
+  /**
+   * Get the storage type.
+   *
+   * @return The storage type.
+   */
+  public StorageType getStorageType() {
+    return storageType;
+  }
+
+  /**
+   * Get the unique ID.
+   *
+   * @return the unique resource ID
+   */
+  public long getID() {
+    return id;
+  }
+
+  /**
+   * Get the database ID from the parent database configuration.
+   *
+   * @return the database ID, or 0 if database configuration not set
+   */
+  public long getDatabaseId() {
+    return databaseConfig != null
+        ? databaseConfig.getDatabaseId()
+        : 0;
+  }
+
+  @Override
+  public int hashCode() {
+    return Objects.hash(storageType, versioningType, hashType, resourcePath, databaseConfig);
+  }
+
+  @Override
+  public boolean equals(final Object obj) {
+    if (!(obj instanceof final ResourceConfiguration other))
+      return false;
+
+    return Objects.equals(storageType, other.storageType) && Objects.equals(versioningType, other.versioningType)
+        && Objects.equals(hashType, other.hashType) && Objects.equals(resourcePath, other.resourcePath)
+        && Objects.equals(databaseConfig, other.databaseConfig);
+  }
+
+  @Override
+  public String toString() {
+    return ToStringHelper.of(this)
+                      .add("Resource", resourcePath)
+                      .add("Type", storageType)
+                      .add("Revision", versioningType)
+                      .add("HashKind", hashType)
+                      .toString();
+  }
+
+  /**
+   * Get the resource.
+   *
+   * @return the resource
+   */
+  public Path getResource() {
+    return resourcePath;
+  }
+
+  /**
+   * Get the resource name.
+   *
+   * @return the resource name
+   */
+  public String getName() {
+    return resourceName;
+  }
+
+  public boolean storeDiffs() {
+    return storeDiffs;
+  }
+
+  /**
+   * Get the configuration file.
+   *
+   * @return configuration file
+   */
+  public Path getConfigFile() {
+    return resourcePath.resolve(ResourcePaths.CONFIG_BINARY.getPath());
+  }
+
+  public boolean storeChildCount() {
+    return storeChildCount;
+  }
+
+  public boolean storeNodeHistory() {
+    return storeNodeHistory;
+  }
+
+  /**
+   * Get the valid time configuration.
+   *
+   * @return the valid time configuration, or null if not configured
+   */
+  public ValidTimeConfig getValidTimeConfig() {
+    return validTimeConfig;
+  }
+
+  /**
+   * Check if valid time support is enabled for this resource.
+   *
+   * @return true if valid time is configured, false otherwise
+   */
+  public boolean hasValidTimeSupport() {
+    return validTimeConfig != null;
+  }
+
+  /**
+   * JSON names.
+   */
+  private static final String[] JSONNAMES = {"binaryEncoding", "revisioning", "revisioningClass",
+      "numbersOfRevisiontoRestore", "byteHandlerClasses", "storageKind", "hashKind", "hashFunction", "compression",
+      "pathSummary", "resourceID", "deweyIDsStored", "persistenter", "storeDiffs", "customCommitTimestamps",
+      "storeNodeHistory", "storeChildCount", "stringCompressionType", "indexBackendType", "deweyIdSiblingDistance",
+      "verifyChecksumsOnRead", "hashAlgorithm", "validTimeConfig", "validFromPath", "validToPath",
+      "pathStatistics", "repairBulkInsertHashes"};
+
+  /**
+   * Serialize the configuration.
+   *
+   * @param config configuration to serialize
+   * @throws SirixIOException if an I/O error occurs
+   */
+  public static void serialize(final ResourceConfiguration config) throws SirixIOException {
+    final Path configFile = config.getConfigFile();
+    try (final FileWriter fileWriter = new FileWriter(configFile.toFile());
+        final JsonWriter jsonWriter = new JsonWriter(fileWriter)) {
+      jsonWriter.beginObject();
+      // Binary encoding | page layout.
+      jsonWriter.name(JSONNAMES[0]).value(config.binaryVersion.name());
+      // Versioning.
+      jsonWriter.name(JSONNAMES[1]);
+      jsonWriter.beginObject();
+      jsonWriter.name(JSONNAMES[2]).value(config.versioningType.name());
+      jsonWriter.name(JSONNAMES[3]).value(config.maxNumberOfRevisionsToRestore);
+      jsonWriter.endObject();
+      // ByteHandlers.
+      jsonWriter.name(JSONNAMES[4]);
+      jsonWriter.beginArray();
+      for (final ByteHandler handler : config.byteHandlePipeline.getComponents()) {
+        ByteHandlerKind.getKind(handler.getClass()).serialize(handler, jsonWriter);
+      }
+      jsonWriter.endArray();
+      // Storage type.
+      jsonWriter.name(JSONNAMES[5]).value(config.storageType.name());
+      // Hashing type.
+      jsonWriter.name(JSONNAMES[6]).value(config.hashType.name());
+      // Hash function.
+      jsonWriter.name(JSONNAMES[7]).value(config.nodeHashFunction.toString());
+      // Text compression.
+      jsonWriter.name(JSONNAMES[8]).value(config.useTextCompression);
+      // Path summary.
+      jsonWriter.name(JSONNAMES[9]).value(config.withPathSummary);
+      // ID.
+      jsonWriter.name(JSONNAMES[10]).value(config.id);
+      // Dewey IDs stored or not.
+      jsonWriter.name(JSONNAMES[11]).value(config.areDeweyIDsStored);
+      // Persistenter.
+      jsonWriter.name(JSONNAMES[12]).value(config.recordPersister.getClass().getName());
+      // Diffs.
+      jsonWriter.name(JSONNAMES[13]).value(config.storeDiffs);
+      // Custom commit timestamps.
+      jsonWriter.name(JSONNAMES[14]).value(config.customCommitTimestamps);
+      // Node history.
+      jsonWriter.name(JSONNAMES[15]).value(config.storeNodeHistory);
+      // Child count.
+      jsonWriter.name(JSONNAMES[16]).value(config.storeChildCount);
+      // String compression type.
+      jsonWriter.name(JSONNAMES[17]).value(config.stringCompressionType.name());
+      // Index backend type.
+      jsonWriter.name(JSONNAMES[18]).value(config.indexBackendType.name());
+      // DeweyID sibling distance.
+      jsonWriter.name(JSONNAMES[19]).value(config.deweyIdSiblingDistance);
+      // Verify checksums on read.
+      jsonWriter.name(JSONNAMES[20]).value(config.verifyChecksumsOnRead);
+      // Hash algorithm for checksums.
+      jsonWriter.name(JSONNAMES[21]).value(config.hashAlgorithm.name());
+      // Valid time configuration.
+      if (config.validTimeConfig != null) {
+        jsonWriter.name(JSONNAMES[22]);
+        jsonWriter.beginObject();
+        jsonWriter.name(JSONNAMES[23]).value(config.validTimeConfig.getValidFromPath());
+        jsonWriter.name(JSONNAMES[24]).value(config.validTimeConfig.getValidToPath());
+        jsonWriter.endObject();
+      }
+      // Path statistics.
+      jsonWriter.name(JSONNAMES[25]).value(config.withPathStatistics);
+      // Bulk-insert hash repair (opt-in).
+      jsonWriter.name(JSONNAMES[26]).value(config.repairBulkInsertHashes);
+      jsonWriter.endObject();
+    } catch (final IOException e) {
+      throw new SirixIOException(e);
+    }
+
+    // Database config.
+    DatabaseConfiguration.serialize(config.databaseConfig);
+  }
+
+  /**
+   * Deserializing a Resource configuration from a JSON-file from the persistent storage. //todo add
+   * track child count parameter here
+   *
+   * @param file where the resource lies in.
+   * @return a complete {@link ResourceConfiguration} instance
+   * @throws SirixIOException if an I/O error occurs
+   */
+  public static ResourceConfiguration deserialize(final Path file) throws SirixIOException {
+    try {
+      final Path configFile = file.resolve(ResourcePaths.CONFIG_BINARY.getPath());
+      final FileReader fileReader = new FileReader(configFile.toFile());
+      final JsonReader jsonReader = new JsonReader(fileReader);
+      jsonReader.beginObject();
+      // Binary encoding version.
+      String name = jsonReader.nextName();
+      assert name.equals(JSONNAMES[0]);
+      final BinaryEncodingVersion binaryEncodingVersion = BinaryEncodingVersion.valueOf(jsonReader.nextString());
+      // Versioning.
+      name = jsonReader.nextName();
+      assert name.equals(JSONNAMES[1]);
+      jsonReader.beginObject();
+      name = jsonReader.nextName();
+      assert name.equals(JSONNAMES[2]);
+      final VersioningType revisioning = VersioningType.valueOf(jsonReader.nextString());
+      name = jsonReader.nextName();
+      assert name.equals(JSONNAMES[3]);
+      final int revisionToRestore = jsonReader.nextInt();
+      jsonReader.endObject();
+      // ByteHandlers.
+      final List<ByteHandler> handlerList = new ArrayList<>();
+      name = jsonReader.nextName();
+      assert name.equals(JSONNAMES[4]);
+      jsonReader.beginArray();
+      while (jsonReader.hasNext()) {
+        jsonReader.beginObject();
+        @SuppressWarnings("unchecked")
+        final Class<ByteHandler> clazzName = (Class<ByteHandler>) Class.forName(jsonReader.nextName());
+        handlerList.add(ByteHandlerKind.getKind(clazzName).deserialize(jsonReader));
+        jsonReader.endObject();
+      }
+      jsonReader.endArray();
+      final ByteHandlerPipeline pipeline = new ByteHandlerPipeline(handlerList.toArray(new ByteHandler[0]));
+      // Storage type.
+      name = jsonReader.nextName();
+      assert name.equals(JSONNAMES[5]);
+      final StorageType storage = StorageType.valueOf(jsonReader.nextString());
+      // Hashing type.
+      name = jsonReader.nextName();
+      assert name.equals(JSONNAMES[6]);
+      final HashType hashing = HashType.valueOf(jsonReader.nextString());
+      // Hashing function.
+      name = jsonReader.nextName();
+      assert name.equals(JSONNAMES[7]);
+      jsonReader.nextString();
+      // Text compression.
+      name = jsonReader.nextName();
+      assert name.equals(JSONNAMES[8]);
+      final boolean compression = jsonReader.nextBoolean();
+      // Path summary.
+      name = jsonReader.nextName();
+      assert name.equals(JSONNAMES[9]);
+      final boolean pathSummary = jsonReader.nextBoolean();
+      // Unique ID.
+      name = jsonReader.nextName();
+      assert name.equals(JSONNAMES[10]);
+      final int ID = jsonReader.nextInt();
+      name = jsonReader.nextName();
+      assert name.equals(JSONNAMES[11]);
+      final boolean deweyIDsStored = jsonReader.nextBoolean();
+      name = jsonReader.nextName();
+      assert name.equals(JSONNAMES[12]);
+      final Class<?> persistenterClazz = Class.forName(jsonReader.nextString());
+      final Constructor<?> persistenterConstr = persistenterClazz.getConstructors()[0];
+      final RecordSerializer serializer = (RecordSerializer) persistenterConstr.newInstance();
+      name = jsonReader.nextName();
+      assert name.equals(JSONNAMES[13]);
+      final boolean storeDiffs = jsonReader.nextBoolean();
+      name = jsonReader.nextName();
+      assert name.equals(JSONNAMES[14]);
+      final boolean customCommitTimestamps = jsonReader.nextBoolean();
+      name = jsonReader.nextName();
+      assert name.equals(JSONNAMES[15]);
+      final boolean storeNodeHistory = jsonReader.nextBoolean();
+      name = jsonReader.nextName();
+      assert name.equals(JSONNAMES[16]);
+      final boolean storeChildCount = jsonReader.nextBoolean();
+
+      // String compression type (optional for backward compatibility with older configs)
+      StringCompressionType stringCompressionType = StringCompressionType.NONE;
+      if (jsonReader.hasNext()) {
+        name = jsonReader.nextName();
+        if (name.equals(JSONNAMES[17])) {
+          stringCompressionType = StringCompressionType.valueOf(jsonReader.nextString());
+        }
+      }
+
+      // Index backend type (optional for backward compatibility with older configs)
+      IndexBackendType indexBackendType = IndexBackendType.RBTREE;
+      if (jsonReader.hasNext()) {
+        name = jsonReader.nextName();
+        if (name.equals(JSONNAMES[18])) {
+          indexBackendType = IndexBackendType.valueOf(jsonReader.nextString());
+        }
+      }
+
+      // DeweyID sibling distance (optional for backward compatibility with older configs)
+      int deweyIdSiblingDistance = 16; // Default value
+      if (jsonReader.hasNext()) {
+        name = jsonReader.nextName();
+        if (name.equals(JSONNAMES[19])) {
+          deweyIdSiblingDistance = jsonReader.nextInt();
+        }
+      }
+
+      // Verify checksums on read (optional for backward compatibility with older configs)
+      boolean verifyChecksumsOnRead = true; // Default value
+      if (jsonReader.hasNext()) {
+        name = jsonReader.nextName();
+        if (name.equals(JSONNAMES[20])) {
+          verifyChecksumsOnRead = jsonReader.nextBoolean();
+        }
+      }
+
+      // Hash algorithm (optional for backward compatibility with older configs)
+      HashAlgorithm hashAlgorithm = HashAlgorithm.XXH3; // Default value
+      if (jsonReader.hasNext()) {
+        name = jsonReader.nextName();
+        if (name.equals(JSONNAMES[21])) {
+          hashAlgorithm = HashAlgorithm.valueOf(jsonReader.nextString());
+        }
+      }
+
+      // Valid time configuration (optional for backward compatibility with older configs)
+      ValidTimeConfig validTimeConfig = null;
+      // Path statistics flag (optional for backward compatibility with older configs)
+      boolean pathStatistics = false;
+      boolean repairBulkInsertHashes = false;
+      while (jsonReader.hasNext()) {
+        name = jsonReader.nextName();
+        if (name.equals(JSONNAMES[22])) {
+          jsonReader.beginObject();
+          String validFromPath = null;
+          String validToPath = null;
+          while (jsonReader.hasNext()) {
+            String fieldName = jsonReader.nextName();
+            if (fieldName.equals(JSONNAMES[23])) {
+              validFromPath = jsonReader.nextString();
+            } else if (fieldName.equals(JSONNAMES[24])) {
+              validToPath = jsonReader.nextString();
+            }
+          }
+          jsonReader.endObject();
+          if (validFromPath != null && validToPath != null) {
+            validTimeConfig = new ValidTimeConfig(validFromPath, validToPath);
+          }
+        } else if (name.equals(JSONNAMES[25])) {
+          pathStatistics = jsonReader.nextBoolean();
+        } else if (name.equals(JSONNAMES[26])) {
+          repairBulkInsertHashes = jsonReader.nextBoolean();
+        }
+      }
+
+      jsonReader.endObject();
+      jsonReader.close();
+      fileReader.close();
+
+      // Deserialize database config.
+      final DatabaseConfiguration dbConfig = DatabaseConfiguration.deserialize(file.getParent().getParent());
+
+      // Builder.
+      final ResourceConfiguration.Builder builder = ResourceConfiguration.newBuilder(file.getFileName().toString());
+      builder.binaryEncodingVersion(binaryEncodingVersion)
+             .byteHandlerPipeline(pipeline)
+             .hashKind(hashing)
+             .versioningApproach(revisioning)
+             .maxNumberOfRevisionsToRestore(revisionToRestore)
+             .storageType(storage)
+             .persistenter(serializer)
+             .useTextCompression(compression)
+             .buildPathSummary(pathSummary)
+             .useDeweyIDs(deweyIDsStored)
+             .storeDiffs(storeDiffs)
+             .storeChildCount(storeChildCount)
+             .customCommitTimestamps(customCommitTimestamps)
+             .storeNodeHistory(storeNodeHistory)
+             .stringCompressionType(stringCompressionType)
+             .indexBackendType(indexBackendType)
+             .deweyIdSiblingDistance(deweyIdSiblingDistance)
+             .verifyChecksumsOnRead(verifyChecksumsOnRead)
+             .hashAlgorithm(hashAlgorithm)
+             .validTimeConfig(validTimeConfig)
+             .buildPathStatistics(pathStatistics)
+             .repairBulkInsertHashes(repairBulkInsertHashes);
+
+      // Deserialized instance.
+      final ResourceConfiguration config = new ResourceConfiguration(builder);
+      config.setDatabaseConfiguration(dbConfig);
+      return config.setID(ID);
+    } catch (IOException | ClassNotFoundException | IllegalArgumentException | InstantiationException
+        | IllegalAccessException | InvocationTargetException e) {
+      throw new SirixIOException(e);
+    }
+  }
+
+  /**
+   * Builder class for generating new {@link ResourceConfiguration} instance.
+   */
+  public static final class Builder {
+
+    /**
+     * Determines if diffs should be stored or not.
+     */
+    public boolean storeDiffs = true;
+
+    /**
+     * Hashing function for hashing nodes.
+     */
+    private final LongHashFunction hashFunction = LongHashFunction.xx3();
+
+    /**
+     * Type of Storage (File, Berkeley).
+     */
+    private StorageType type = STORAGE;
+
+    /**
+     * Kind of revisioning (Incremental, Differential).
+     */
+    private VersioningType revisionKind = VERSIONING;
+
+    /**
+     * Kind of integrity hash (rolling, postorder).
+     */
+    private HashType hashType = HASH_TYPE;
+
+    /**
+     * Number of revisions to restore a complete set of data.
+     */
+    private int maxNumberOfRevisionsToRestore = VERSIONS_TO_RESTORE;
+
+    /**
+     * Record/Node persistenter.
+     */
+    private RecordSerializer persistenter = NODE_SERIALIZER;
+
+    /**
+     * Resource for this session.
+     */
+    private final String resource;
+
+    /**
+     * Determines if text-compression should be used or not (default is true).
+     */
+    private boolean useTextCompression;
+
+    /**
+     * Byte handler pipeline.
+     */
+    private ByteHandlerPipeline byteHandler;
+
+    /**
+     * Determines if DeweyIDs should be used or not.
+     */
+    private boolean useDeweyIDs = false;
+
+    /**
+     * The distance between sibling DeweyIDs when generating new IDs. Default is 16, which provides a
+     * good balance for mixed workloads.
+     */
+    private int deweyIdSiblingDistance = 16;
+
+    /**
+     * Determines if a path summary should be build or not.
+     */
+    private boolean pathSummary;
+
+    /**
+     * Determines if per-path value statistics are maintained on PathSummary nodes.
+     * Requires {@link #pathSummary} to be {@code true}.
+     */
+    private boolean pathStatistics;
+
+    /** Opt-in postorder hash repair after auto-committing bulk inserts (costly: full subtree walk). */
+    private boolean repairBulkInsertHashes = false;
+
+    /**
+     * Determines whether child count should be tracked or not.
+     */
+    private boolean storeChildCount;
+
+    /**
+     * Determines if custom commit timestamps should be stored or not.
+     */
+    private boolean customCommitTimestamps;
+
+    /**
+     * Determines if node history should be stored or not.
+     */
+    private boolean storeNodeHistory = true;
+
+    private BinaryEncodingVersion binaryEncodingVersion = BINARY_ENCODING_VERSION;
+
+    /**
+     * String compression type for string-containing nodes.
+     */
+    private StringCompressionType stringCompressionType = StringCompressionType.NONE;
+
+    /**
+     * Backend type for secondary indexes (PATH, CAS, NAME). Defaults to HOT for best performance.
+     */
+    private IndexBackendType indexBackendType = IndexBackendType.HOT;
+
+    /**
+     * Whether to verify page checksums on read operations. Default is true for data integrity.
+     */
+    private boolean verifyChecksumsOnRead = true;
+
+    /**
+     * Hash algorithm for page checksums. Default is XXH3 for maximum performance.
+     */
+    private HashAlgorithm hashAlgorithm = HashAlgorithm.XXH3;
+
+    /**
+     * Configuration for valid time support in bitemporal queries. Default is null (no valid time
+     * support).
+     */
+    private ValidTimeConfig validTimeConfig = null;
+
+    /**
+     * Constructor, setting the mandatory fields.
+     *
+     * @param resource the name of the resource
+     * @throws NullPointerException if {@code resource} or {@code config} is {@code null}
+     */
+    public Builder(final String resource) {
+      this.resource = requireNonNull(resource);
+      pathSummary = true;
+      storeChildCount = true;
+      byteHandler = selectDefaultByteHandler();
+    }
+
+    /**
+     * Set the storage type.
+     *
+     * @param type storage type to use
+     * @return reference to the builder object
+     */
+    public Builder storageType(final StorageType type) {
+      this.type = requireNonNull(type);
+      return this;
+    }
+
+    // White-box per-region encoders keep scans SARGable, so outer block compression is off by
+    // default; set -Dsirix.compression=lz4 for storage-size A/Bs that re-enable the legacy pipeline.
+    private ByteHandlerPipeline selectDefaultByteHandler() {
+      final String choice = System.getProperty("sirix.compression", "none").toLowerCase();
+      switch (choice) {
+        case "none":
+          return new ByteHandlerPipeline();
+        case "lz4":
+          if (!FFILz4Compressor.isNativeAvailable()) {
+            // Graceful degrade: missing native → uncompressed pages, operator sees a warning.
+            System.err.println(
+                "[sirix] WARN: liblz4 not available, falling back to uncompressed pages.");
+            return new ByteHandlerPipeline();
+          }
+          return new ByteHandlerPipeline(new FFILz4Compressor());
+        default:
+          throw new IllegalArgumentException(
+              "Unknown sirix.compression value: '" + choice + "' (expected: none, lz4)");
+      }
+    }
+
+    /**
+     * Set the record persistenter.
+     *
+     * @param persistenter the record persistenter
+     * @return reference to the builder object
+     */
+    public Builder persistenter(final RecordSerializer persistenter) {
+      this.persistenter = requireNonNull(persistenter);
+      return this;
+    }
+
+    /**
+     * Set to {@code false} if no diffs should be stored.
+     *
+     * @param storeDiffs {code true}, if diffs should be stored, {@code false} if not
+     * @return reference to the builder object
+     */
+    public Builder storeDiffs(final boolean storeDiffs) {
+      this.storeDiffs = storeDiffs;
+      return this;
+    }
+
+    /**
+     * Set the versioning algorithm to use.
+     *
+     * @param versioning versioning algorithm to use
+     * @return reference to the builder object
+     */
+    public Builder versioningApproach(final VersioningType versioning) {
+      revisionKind = requireNonNull(versioning);
+      return this;
+    }
+
+    /**
+     * Set the hash kind to use for the nodes.
+     *
+     * @param hashKind hash kind to use
+     * @return reference to the builder object
+     */
+    public Builder hashKind(final HashType hashKind) {
+      this.hashType = requireNonNull(hashKind);
+      return this;
+    }
+
+    /**
+     * Set the byte handler pipeline.
+     *
+     * @param byteHandler byte handler pipeline
+     * @return reference to the builder object
+     */
+    public Builder byteHandlerPipeline(final ByteHandlerPipeline byteHandler) {
+      this.byteHandler = requireNonNull(byteHandler);
+      return this;
+    }
+
+    /**
+     * Set the maximum number of revisions to restore.
+     *
+     * @param revisionsToRestore number of versions to restore
+     * @return reference to the builder object
+     */
+    public Builder maxNumberOfRevisionsToRestore(final int revisionsToRestore) {
+      checkArgument(revisionsToRestore > 0, "revisionsToRestore must be > 0!");
+      this.maxNumberOfRevisionsToRestore = revisionsToRestore;
+      return this;
+    }
+
+    /**
+     * Determines if DeweyIDs should be stored or not.
+     *
+     * @param useDeweyIDs flag whihc represents to use the deweyIds
+     * @return reference to the builder object
+     */
+    public Builder useDeweyIDs(final boolean useDeweyIDs) {
+      this.useDeweyIDs = useDeweyIDs;
+      return this;
+    }
+
+    /**
+     * Sets the distance between sibling DeweyIDs when generating new IDs.
+     * 
+     * <p>
+     * Larger values (e.g., 64, 128) are better for high-insert workloads as they reduce the chance of
+     * needing to overflow into deeper levels. Smaller values (e.g., 8, 16) result in more compact
+     * DeweyIDs for read-mostly workloads.
+     * </p>
+     * 
+     * <p>
+     * Must be a positive even number. Default is 16.
+     * </p>
+     *
+     * @param distance the distance between siblings (must be positive and even)
+     * @return reference to the builder object
+     * @throws IllegalArgumentException if distance is not positive or not even
+     */
+    public Builder deweyIdSiblingDistance(final int distance) {
+      checkArgument(distance > 0, "deweyIdSiblingDistance must be positive!");
+      checkArgument(distance % 2 == 0, "deweyIdSiblingDistance must be even!");
+      this.deweyIdSiblingDistance = distance;
+      return this;
+    }
+
+    /**
+     * Determines if text-compression should be used or not.
+     *
+     * @param useTextCompression use text compression or not (default: yes)
+     * @return reference to the builder object
+     */
+    public Builder useTextCompression(final boolean useTextCompression) {
+      this.useTextCompression = useTextCompression;
+      return this;
+    }
+
+    /**
+     * Determines if a path summary should be build.
+     *
+     * @return reference to the builder object
+     */
+    public Builder buildPathSummary(final boolean buildPathSummary) {
+      pathSummary = buildPathSummary;
+      return this;
+    }
+
+    /**
+     * Determines if per-path value statistics (count, nullCount, sum, min, max, HLL)
+     * are maintained on PathSummary nodes. Requires {@code buildPathSummary(true)}.
+     *
+     * <p>When enabled, aggregate queries ({@code sum/avg/min/max}, {@code countDistinct})
+     * over unfiltered paths short-circuit through the PathSummary — microseconds instead
+     * of a full scan. Costs ~10-20% write-path overhead on top of plain PathSummary
+     * maintenance.
+     *
+     * @return reference to the builder object
+     * @throws IllegalStateException if enabled without a path summary
+     */
+    public Builder buildPathStatistics(final boolean buildPathStatistics) {
+      if (buildPathStatistics && !pathSummary) {
+        throw new IllegalStateException(
+            "buildPathStatistics requires buildPathSummary(true) — enable the path summary first");
+      }
+      this.pathStatistics = buildPathStatistics;
+      return this;
+    }
+
+    /**
+     * Opt in to the postorder hash/descendant-count repair at the END of auto-committing bulk
+     * inserts. The repair walks the ENTIRE imported subtree — for large imports that can rival
+     * the import itself — so it defaults to {@code false}: bulk-imported nodes then carry hash 0
+     * in the final revision. Enable for resources where hash integrity over bulk-loaded data
+     * matters more than import speed.
+     */
+    public Builder repairBulkInsertHashes(final boolean repair) {
+      this.repairBulkInsertHashes = repair;
+      return this;
+    }
+
+    /**
+     * Determines if the child count of a node should be stored or not.
+     *
+     * @param storeChildCount store child count or not
+     * @return reference to the builder object
+     */
+    public Builder storeChildCount(final boolean storeChildCount) {
+      this.storeChildCount = storeChildCount;
+      return this;
+    }
+
+    /**
+     * Set to {@code true} if custom commit timestamps should be stored.
+     *
+     * @param customCommitTimestamps {code true}, if custom commit timestamps should be stored,
+     *        {@code false} if not
+     * @return reference to the builder object
+     */
+    public Builder customCommitTimestamps(final boolean customCommitTimestamps) {
+      this.customCommitTimestamps = customCommitTimestamps;
+      return this;
+    }
+
+    /**
+     * Set to {@code true} if node history should be stored.
+     *
+     * @param storeNodeHistory {code true}, if node history should be stored, {@code false} if not
+     * @return reference to the builder object
+     */
+    public Builder storeNodeHistory(boolean storeNodeHistory) {
+      this.storeNodeHistory = storeNodeHistory;
+      return this;
+    }
+
+    /**
+     * Set the binary encoding version number.
+     *
+     * @param binaryEncodingVersion the binary encoding version number
+     * @return reference to the builder object
+     */
+    public Builder binaryEncodingVersion(BinaryEncodingVersion binaryEncodingVersion) {
+      this.binaryEncodingVersion = requireNonNull(binaryEncodingVersion);
+      return this;
+    }
+
+    /**
+     * Set the string compression type for string-containing nodes.
+     * 
+     * <p>
+     * This controls whether and how strings in JSON/XML nodes are compressed:
+     * <ul>
+     * <li>{@link StringCompressionType#NONE} - No per-string compression (default)</li>
+     * <li>{@link StringCompressionType#FSST} - Fast Static Symbol Table compression</li>
+     * </ul>
+     *
+     * @param stringCompressionType the compression type to use
+     * @return reference to the builder object
+     */
+    public Builder stringCompressionType(StringCompressionType stringCompressionType) {
+      this.stringCompressionType = requireNonNull(stringCompressionType);
+      return this;
+    }
+
+    /**
+     * Set the backend type for secondary indexes (PATH, CAS, NAME).
+     * 
+     * <p>
+     * This controls which data structure is used for storing index data:
+     * <ul>
+     * <li>{@link IndexBackendType#RBTREE} - Red-Black Tree (default, stable)</li>
+     * <li>{@link IndexBackendType#HOT} - Height-Optimized Trie (high performance)</li>
+     * </ul>
+     *
+     * @param indexBackendType the index backend type to use
+     * @return reference to the builder object
+     */
+    public Builder indexBackendType(IndexBackendType indexBackendType) {
+      this.indexBackendType = requireNonNull(indexBackendType);
+      return this;
+    }
+
+    /**
+     * Enable HOT (Height-Optimized Trie) indexes for this resource.
+     * 
+     * <p>
+     * This is the default, so calling this method is optional unless explicitly overriding a previous
+     * setting.
+     * </p>
+     * 
+     * <p>
+     * This is a convenience method equivalent to calling
+     * {@code indexBackendType(IndexBackendType.HOT)}.
+     * </p>
+     * 
+     * <p>
+     * HOT indexes provide better performance for large datasets due to improved cache utilization and
+     * reduced memory accesses.
+     * </p>
+     *
+     * @return reference to the builder object
+     */
+    public Builder useHOTIndexes() {
+      this.indexBackendType = IndexBackendType.HOT;
+      return this;
+    }
+
+    /**
+     * Use RBTree (Red-Black Tree) indexes for this resource.
+     * 
+     * <p>
+     * This is a convenience method equivalent to calling
+     * {@code indexBackendType(IndexBackendType.RBTREE)}.
+     * </p>
+     * 
+     * <p>
+     * RBTree is the traditional index implementation. Use this if you prefer the more established
+     * implementation over the newer HOT backend.
+     * </p>
+     *
+     * @return reference to the builder object
+     */
+    public Builder useRBTreeIndexes() {
+      this.indexBackendType = IndexBackendType.RBTREE;
+      return this;
+    }
+
+    /**
+     * Enable or disable page checksum verification on read operations.
+     * 
+     * <p>
+     * When enabled, each page read from storage is verified against its stored XXH3 hash to detect
+     * corruption. Uses zero-copy verification for native memory segments (~15 GB/s throughput).
+     * </p>
+     * 
+     * <p>
+     * Default is {@code true} for data integrity. Only disable for benchmarking or if external
+     * integrity mechanisms are in place.
+     * </p>
+     *
+     * @param verify true to enable checksum verification, false to disable
+     * @return reference to the builder object
+     */
+    public Builder verifyChecksumsOnRead(boolean verify) {
+      this.verifyChecksumsOnRead = verify;
+      return this;
+    }
+
+    /**
+     * Set the hash algorithm for page checksums.
+     *
+     * <p>
+     * Default is {@link HashAlgorithm#XXH3}. Changing the algorithm after pages have been written
+     * requires re-writing all pages.
+     * </p>
+     *
+     * @param algorithm the hash algorithm to use
+     * @return reference to the builder object
+     */
+    public Builder hashAlgorithm(HashAlgorithm algorithm) {
+      this.hashAlgorithm = requireNonNull(algorithm);
+      return this;
+    }
+
+    /**
+     * Set the valid time configuration for bitemporal queries.
+     *
+     * <p>
+     * When set, this enables first-class valid time support with optimized bitemporal queries using
+     * functions like jn:valid-at() and jn:open-bitemporal().
+     * </p>
+     *
+     * <p>
+     * CAS indexes will be automatically created for the specified paths when the resource is opened for
+     * writing.
+     * </p>
+     *
+     * @param validTimeConfig the valid time configuration, or null to disable
+     * @return reference to the builder object
+     */
+    public Builder validTimeConfig(ValidTimeConfig validTimeConfig) {
+      this.validTimeConfig = validTimeConfig;
+      return this;
+    }
+
+    /**
+     * Set the valid time paths for bitemporal queries.
+     *
+     * <p>
+     * This is a convenience method equivalent to calling
+     * {@code validTimeConfig(new ValidTimeConfig(validFromPath, validToPath))}.
+     * </p>
+     *
+     * <p>
+     * When set, CAS indexes will be automatically created for these paths to enable optimized
+     * bitemporal queries.
+     * </p>
+     *
+     * @param validFromPath JSON path to the validFrom field (e.g., "$.validFrom" or "validFrom")
+     * @param validToPath JSON path to the validTo field (e.g., "$.validTo" or "validTo")
+     * @return reference to the builder object
+     * @throws NullPointerException if any argument is null
+     */
+    public Builder validTimePaths(String validFromPath, String validToPath) {
+      this.validTimeConfig = new ValidTimeConfig(validFromPath, validToPath);
+      return this;
+    }
+
+    /**
+     * Enable valid time support using convention-based field names.
+     *
+     * <p>
+     * This uses the standard field names "_validFrom" and "_validTo".
+     * </p>
+     *
+     * <p>
+     * This is a convenience method equivalent to calling
+     * {@code validTimeConfig(ValidTimeConfig.withConventionalPaths())}.
+     * </p>
+     *
+     * @return reference to the builder object
+     */
+    public Builder useConventionalValidTimePaths() {
+      this.validTimeConfig = ValidTimeConfig.withConventionalPaths();
+      return this;
+    }
+
+    @Override
+    public String toString() {
+      return ToStringHelper.of(this)
+                        .add("binaryEncodingVersion", binaryEncodingVersion)
+                        .add("Type", type)
+                        .add("RevisionKind", revisionKind)
+                        .add("HashKind", hashType)
+                        .add("HashFunction", hashFunction)
+                        .add("PathSummary", pathSummary)
+                        .add("TextCompression", useTextCompression)
+                        .add("Store diffs", storeDiffs)
+                        .add("Store child count", storeChildCount)
+                        .add("Store node history", storeNodeHistory)
+                        .add("Custom commit timestamps", customCommitTimestamps)
+                        .add("Max number of revisions to restore", maxNumberOfRevisionsToRestore)
+                        .add("Use deweyIDs", useDeweyIDs)
+                        .add("Byte handler pipeline", byteHandler)
+                        .add("Index backend type", indexBackendType)
+                        .add("Verify checksums on read", verifyChecksumsOnRead)
+                        .add("Valid time config", validTimeConfig)
+                        .toString();
+    }
+
+    /**
+     * Building a new {@link ResourceConfiguration} with immutable fields.
+     *
+     * @return a new {@link ResourceConfiguration} instance
+     */
+    public ResourceConfiguration build() {
+      return new ResourceConfiguration(this);
+    }
+  }
+}

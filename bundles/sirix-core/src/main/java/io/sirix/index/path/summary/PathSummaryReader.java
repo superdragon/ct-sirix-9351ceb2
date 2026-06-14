@@ -1,0 +1,1194 @@
+package io.sirix.index.path.summary;
+
+import io.sirix.utils.ToStringHelper;
+import io.brackit.query.atomic.QNm;
+import io.brackit.query.util.path.Path;
+import io.brackit.query.util.path.PathException;
+import io.sirix.access.User;
+import io.sirix.access.trx.node.CommitCredentials;
+import io.sirix.api.Axis;
+import io.sirix.api.NodeCursor;
+import io.sirix.api.NodeReadOnlyTrx;
+import io.sirix.api.NodeTrx;
+import io.sirix.api.ResourceSession;
+import io.sirix.api.StorageEngineReader;
+import io.sirix.api.json.JsonResourceSession;
+import io.sirix.axis.DescendantAxis;
+import io.sirix.axis.IncludeSelf;
+import io.sirix.axis.filter.FilterAxis;
+import io.sirix.axis.filter.PathNameFilter;
+import io.sirix.axis.pathsummary.LevelOrderSettingInMemoryInstancesAxis;
+import io.sirix.cache.Cache;
+import io.sirix.cache.PathSummaryData;
+import io.sirix.cache.PathSummaryCacheKey;
+import io.sirix.exception.SirixException;
+import io.sirix.exception.SirixIOException;
+import io.sirix.index.IndexType;
+import io.sirix.node.NodeKind;
+import io.sirix.node.NullNode;
+import io.sirix.node.SirixDeweyID;
+import io.sirix.node.immutable.json.ImmutableJsonDocumentRootNode;
+import io.sirix.node.immutable.xml.ImmutableXmlDocumentRootNode;
+import io.sirix.node.interfaces.NameNode;
+import io.sirix.node.interfaces.StructNode;
+import io.sirix.node.interfaces.immutable.ImmutableNode;
+import io.sirix.node.json.JsonDocumentRootNode;
+import io.sirix.node.xml.XmlDocumentRootNode;
+import io.sirix.page.PathSummaryPage;
+import io.sirix.settings.Constants;
+import io.sirix.settings.DiagnosticSettings;
+import io.sirix.settings.Fixed;
+import io.sirix.utils.NamePageHash;
+import it.unimi.dsi.fastutil.longs.Long2LongOpenHashMap;
+import it.unimi.dsi.fastutil.longs.LongHash;
+import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
+import it.unimi.dsi.fastutil.longs.LongSet;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.BitSet;
+import java.util.Collection;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.Set;
+
+import static java.util.Objects.requireNonNull;
+
+/**
+ * Path summary reader organizing the path classes of a resource.
+ *
+ * @author Johannes Lichtenberger, University of Konstanz
+ */
+@SuppressWarnings({"unused", "UnusedReturnValue"})
+public final class PathSummaryReader implements NodeReadOnlyTrx, NodeCursor {
+
+  private static final Logger LOGGER = LoggerFactory.getLogger(PathSummaryReader.class);
+
+  /**
+   * Debug flag for path summary operations.
+   * 
+   * @see DiagnosticSettings#PATH_SUMMARY_DEBUG
+   */
+  private static final boolean DEBUG_PATH_SUMMARY = DiagnosticSettings.PATH_SUMMARY_DEBUG;
+
+  /**
+   * Strong reference to currently selected node.
+   */
+  private StructNode currentNode;
+
+  /**
+   * Storage engine reader.
+   */
+  private final StorageEngineReader storageEngineReader;
+
+  /**
+   * {@link ResourceSession} reference.
+   */
+  private final ResourceSession<? extends NodeReadOnlyTrx, ? extends NodeTrx> resourceSession;
+
+  /**
+   * Determines if path summary is closed or not.
+   */
+  private boolean isClosed;
+
+  /**
+   * Mapping of a path node key to the path node/document root node.
+   */
+  private StructNode[] pathNodeMapping;
+
+  /**
+   * Mapping of a {@link QNm} to a set of path nodes.
+   */
+  private final Map<QNm, Set<PathNode>> qnmMapping;
+
+  /**
+   * Lazy SIMD-friendly localName → PathNodes index. Built on first call to
+   * {@link #findPathsByLocalName(String)} (or {@link #containsLocalName(String)})
+   * from {@link #qnmMapping}; invalidated by {@link #putQNameMapping} /
+   * {@link #removeQNameMapping}. PathSummary mutations are rare relative to
+   * lookups so the rebuild cost amortises trivially.
+   */
+  private final PathLocalNameIndex localNameIndex = new PathLocalNameIndex();
+
+  /**
+   * The path cache.
+   */
+  private final Map<Path<QNm>, LongSet> pathCache;
+
+  /**
+   * Cache for O(1) child path node lookups using primitives only. Maps
+   * computeChildLookupKey(parentNodeKey, childName, childKind) -> childPathNodeKey. Uses fastutil's
+   * Long2LongOpenHashMap for zero boxing overhead.
+   */
+  private final Long2LongOpenHashMap childLookupCache;
+
+  private boolean init = true;
+
+  /**
+   * Private constructor.
+   *
+   * @param storageEngineReader the storage engine reader
+   * @param resourceSession {@link ResourceSession} reference
+   */
+  private PathSummaryReader(final StorageEngineReader storageEngineReader,
+      final ResourceSession<? extends NodeReadOnlyTrx, ? extends NodeTrx> resourceSession) {
+    pathCache = new HashMap<>();
+    this.storageEngineReader = storageEngineReader;
+    isClosed = false;
+    this.resourceSession = resourceSession;
+
+    final Cache<PathSummaryCacheKey, PathSummaryData> pathSummaryCache =
+        storageEngineReader.getBufferManager().getPathSummaryCache();
+    final PathSummaryCacheKey cacheKey = new PathSummaryCacheKey(storageEngineReader.getDatabaseId(),
+        storageEngineReader.getResourceId(), storageEngineReader.getRevisionNumber());
+    final PathSummaryData pathSummaryData = pathSummaryCache.get(cacheKey);
+
+    if (pathSummaryData == null || storageEngineReader.hasTrxIntentLog()) {
+      if (DEBUG_PATH_SUMMARY) {
+        LOGGER.debug("[PATH_SUMMARY-INIT] Initializing pathNodeMapping: hasTrxIntentLog={}, revision={}",
+            storageEngineReader.hasTrxIntentLog(), storageEngineReader.getRevisionNumber());
+      }
+
+      currentNode =
+          this.storageEngineReader.getRecord(Fixed.DOCUMENT_NODE_KEY.getStandardProperty(), IndexType.PATH_SUMMARY, 0);
+
+      if (currentNode == null) {
+        throw new IllegalStateException("Node couldn't be fetched from persistent storage!");
+      }
+
+      final int maxNrOfNodes =
+          (int) this.storageEngineReader.getPathSummaryPage(this.storageEngineReader.getActualRevisionRootPage()).getMaxNodeKey(0);
+      final int maxNrOfNodesForMap = (int) Math.ceil(maxNrOfNodes / 0.75);
+      pathNodeMapping = new StructNode[maxNrOfNodes + 1];
+      qnmMapping = new HashMap<>(maxNrOfNodesForMap);
+      childLookupCache = new Long2LongOpenHashMap(maxNrOfNodesForMap);
+      childLookupCache.defaultReturnValue(-1L); // Return -1 for missing keys
+      boolean first = true;
+      boolean hasMoved = moveToFirstChild();
+      if (hasMoved) {
+        int nodesLoaded = 0;
+        var axis = new LevelOrderSettingInMemoryInstancesAxis.Builder(this).includeSelf().build();
+        while (axis.hasNext()) {
+          final var pathNode = axis.next();
+          pathNodeMapping[(int) pathNode.getNodeKey()] = pathNode;
+          moveTo(pathNode.getNodeKey());
+          assert this.getNodeKey() == pathNode.getNodeKey();
+          qnmMapping.computeIfAbsent(this.getName(), (unused) -> new HashSet<>()).add(pathNode);
+
+          // Populate parent-child lookup cache for O(1) lookups (primitives only)
+          final long parentKey = pathNode.getParentKey();
+          final long lookupKey =
+              PathSummaryData.computeChildLookupKey(parentKey, this.getName(), pathNode.getPathKind());
+          childLookupCache.put(lookupKey, pathNode.getNodeKey());
+
+          nodesLoaded++;
+          // assert Objects.equals(this.getName(), pathNode.getName());
+        }
+
+        if (DEBUG_PATH_SUMMARY) {
+          LOGGER.debug("[PATH_SUMMARY-INIT]   -> Loaded {} nodes into pathNodeMapping, arraySize={}", nodesLoaded,
+              pathNodeMapping.length);
+        }
+
+        moveToDocumentRoot();
+      }
+      if (!storageEngineReader.hasTrxIntentLog()) {
+        final PathSummaryCacheKey putKey = new PathSummaryCacheKey(storageEngineReader.getDatabaseId(),
+            storageEngineReader.getResourceId(), storageEngineReader.getRevisionNumber());
+        pathSummaryCache.put(putKey, new PathSummaryData(currentNode, pathNodeMapping, qnmMapping, childLookupCache));
+      }
+    } else {
+      if (DEBUG_PATH_SUMMARY) {
+        LOGGER.debug("[PATH_SUMMARY-INIT] Using cached pathSummaryData from revision {}",
+            storageEngineReader.getRevisionNumber());
+      }
+      currentNode = pathSummaryData.currentNode();
+      pathNodeMapping = pathSummaryData.pathNodeMapping();
+      qnmMapping = pathSummaryData.qnmMapping();
+      childLookupCache = pathSummaryData.childLookupCache();
+    }
+
+    init = false;
+  }
+
+  /**
+   * Find child path node by parent key, name, and kind in O(1) time. This is much faster than
+   * iterating through all children with ChildAxis. Uses primitive long operations only - no boxing.
+   *
+   * @param parentNodeKey the parent path node key
+   * @param childName the child name to find
+   * @param childKind the child node kind
+   * @return the child path node key, or -1 if not found
+   */
+  public long findChild(final long parentNodeKey, final QNm childName, final NodeKind childKind) {
+    assertNotClosed();
+    final long lookupKey = PathSummaryData.computeChildLookupKey(parentNodeKey, childName, childKind);
+    return childLookupCache.get(lookupKey); // Returns -1L if not found (default value)
+  }
+
+  /**
+   * Add a child to the lookup cache. Called when a new path node is inserted. Uses primitive long
+   * operations only - no boxing.
+   *
+   * @param parentNodeKey the parent path node key
+   * @param childName the child name
+   * @param childKind the child node kind
+   * @param childNodeKey the child path node key
+   */
+  void putChildLookup(final long parentNodeKey, final QNm childName, final NodeKind childKind,
+      final long childNodeKey) {
+    final long lookupKey = PathSummaryData.computeChildLookupKey(parentNodeKey, childName, childKind);
+    childLookupCache.put(lookupKey, childNodeKey);
+  }
+
+  /**
+   * Remove a child from the lookup cache. Called when a path node is deleted. Uses primitive long
+   * operations only - no boxing.
+   *
+   * @param parentNodeKey the parent path node key
+   * @param childName the child name
+   * @param childKind the child node kind
+   */
+  void removeChildLookup(final long parentNodeKey, final QNm childName, final NodeKind childKind) {
+    final long lookupKey = PathSummaryData.computeChildLookupKey(parentNodeKey, childName, childKind);
+    childLookupCache.remove(lookupKey);
+  }
+
+  @Override
+  public Optional<User> getUser() {
+    return storageEngineReader.getActualRevisionRootPage().getUser();
+  }
+
+  @Override
+  public boolean storeDeweyIDs() {
+    return false;
+  }
+
+  @Override
+  public StorageEngineReader getStorageEngineReader() {
+    return storageEngineReader;
+  }
+
+  /**
+   * Get a new path summary reader instance.
+   *
+   * @param storageEngineReader the {@link StorageEngineReader} instance
+   * @param resourceSession the {@link ResourceSession} instance
+   * @return new path summary reader instance
+   */
+  public static PathSummaryReader getInstance(final StorageEngineReader storageEngineReader,
+      final ResourceSession<? extends NodeReadOnlyTrx, ? extends NodeTrx> resourceSession) {
+    return new PathSummaryReader(requireNonNull(storageEngineReader), requireNonNull(resourceSession));
+  }
+
+  // package private, only used in writer to keep the mapping always up-to-date
+  void putMapping(final long pathNodeKey, final StructNode node) {
+    if (DEBUG_PATH_SUMMARY) {
+      if (node instanceof PathNode pn) {
+        LOGGER.debug("[PATH_SUMMARY-PUT-MAPPING] Updating cache: nodeKey={}, refCount={}, level={}", pathNodeKey,
+            pn.getReferences(), pn.getLevel());
+      } else {
+        LOGGER.debug("[PATH_SUMMARY-PUT-MAPPING] Updating cache: nodeKey={}", pathNodeKey);
+      }
+    }
+
+    if (pathNodeKey >= pathNodeMapping.length) {
+      var nodeCountTimes2 = Constants.NDP_NODE_COUNT << 1;
+      pathNodeMapping = Arrays.copyOf(pathNodeMapping, pathNodeKey >= nodeCountTimes2
+          ? (int) pathNodeKey * 2
+          : nodeCountTimes2);
+    }
+    pathNodeMapping[(int) pathNodeKey] = node;
+  }
+
+  // package private, only used in writer to keep the mapping always up-to-date
+  StructNode removeMapping(final long pathNodeKey) {
+    return pathNodeMapping[(int) pathNodeKey] = null;
+  }
+
+  // package private, only used in writer to keep the mapping always up-to-date
+  void putQNameMapping(final PathNode node, final QNm name) {
+    final Set<PathNode> pathNodes = qnmMapping.computeIfAbsent(this.getName(), (unused) -> new HashSet<>());
+    pathNodes.add(node);
+    qnmMapping.put(name, pathNodes);
+    localNameIndex.invalidate();
+  }
+
+  // package private, only used in writer to keep the mapping always up-to-date
+  void removeQNameMapping(final PathNode node, final QNm name) {
+    final Set<PathNode> pathNodes = qnmMapping.computeIfAbsent(this.getName(), (unused) -> new HashSet<>());
+    if (pathNodes.size() == 1) {
+      qnmMapping.remove(name);
+    } else {
+      pathNodes.remove(node);
+    }
+    localNameIndex.invalidate();
+  }
+
+  /**
+   * Match all descendants of the node denoted by its {@code pathNodeKey} with the given {@code name}.
+   *
+   * @param name the QName
+   * @param pathNodeKey the path node key to start the search from
+   * @param includeSelf if current node should be included or not
+   * @return a set with bits set for each matching path node (its {@code pathNodeKey})
+   */
+  public BitSet matchDescendants(final QNm name, final long pathNodeKey, final IncludeSelf includeSelf) {
+    assertNotClosed();
+    final Set<PathNode> set = qnmMapping.get(name);
+    if (set == null) {
+      return new BitSet(0);
+    }
+    moveTo(pathNodeKey);
+    final BitSet matches = new BitSet();
+    for (final long nodeKey : new FilterAxis<>(new DescendantAxis(this, includeSelf),
+        new PathNameFilter(this, name.toString()))) {
+      matches.set((int) nodeKey);
+    }
+    return matches;
+  }
+
+  /**
+   * Match a {@link QNm} with a minimum level.
+   *
+   * @param name the QName
+   * @param minLevel minimum level
+   * @return a set with bits set for each matching path node
+   */
+  public BitSet match(final QNm name, final int minLevel) {
+    assertNotClosed();
+    final Set<PathNode> set = qnmMapping.get(name);
+    if (set == null) {
+      return new BitSet(0);
+    }
+    final BitSet matches = new BitSet();
+    for (final PathNode psn : set) {
+      if (psn.getLevel() >= minLevel) {
+        matches.set((int) psn.getNodeKey());
+      }
+    }
+    return matches;
+  }
+
+  /**
+   * Match a {@link QNm} with a minimum level.
+   *
+   * @param name the QName
+   * @param minLevel minimum level
+   * @return a set with bits set for each matching path node
+   */
+  public BitSet match(final QNm name, final int minLevel, NodeKind nodeKind) {
+    assertNotClosed();
+    final Set<PathNode> set = qnmMapping.get(name);
+    if (set == null) {
+      return new BitSet(0);
+    }
+    final BitSet matches = new BitSet();
+    for (final PathNode psn : set) {
+      if (psn.getLevel() >= minLevel && psn.getPathKind() == nodeKind) {
+        matches.set((int) psn.getNodeKey());
+      }
+    }
+    return matches;
+  }
+
+  /**
+   * Match a {@link QNm} with a specific level.
+   *
+   * @param name the QName
+   * @param level minimum level
+   * @param nodeKind the node type
+   * @return a set with bits set for each matching path node
+   */
+  public Optional<PathNode> matchLevel(final QNm name, final int level, NodeKind nodeKind) {
+    assertNotClosed();
+    final Set<PathNode> set = qnmMapping.get(name);
+    if (set == null) {
+      return Optional.empty();
+    }
+    for (final PathNode pathNode : set) {
+      if (pathNode.getLevel() == level && pathNode.getPathKind() == nodeKind) {
+        return Optional.of(pathNode);
+      }
+    }
+
+    return Optional.empty();
+  }
+
+  /**
+   * Find every PathNode whose local name equals {@code localName}, regardless of
+   * namespace URI or path depth. Used by the query-time PathStatistics short-circuit
+   * in {@code SirixVectorizedExecutor} — for a query like {@code sum($doc[].age)} the
+   * caller passes {@code "age"} and unions the stats across all matching paths.
+   *
+   * <p>Scan is O(#distinct-paths) — PathSummary is small (typically &lt; 100 paths),
+   * so a linear walk over {@link #qnmMapping} is faster than maintaining a second
+   * index. Returns an empty list if no path matches.
+   */
+  public List<PathNode> findPathsByLocalName(final String localName) {
+    assertNotClosed();
+    if (localName == null) {
+      return List.of();
+    }
+    if (!localNameIndex.isBuilt()) {
+      localNameIndex.build(qnmMapping);
+    }
+    return localNameIndex.findByLocalName(localName);
+  }
+
+  /**
+   * Existence-only variant of {@link #findPathsByLocalName(String)} — returns
+   * {@code true} when at least one path's QNm has the given localName.
+   * Allocates nothing on the hot path; SIMD-scans {@link #qnmMapping}'s dense
+   * localName-key array and stops on the first verified hit.
+   */
+  public boolean containsLocalName(final String localName) {
+    assertNotClosed();
+    if (localName == null) {
+      return false;
+    }
+    if (!localNameIndex.isBuilt()) {
+      localNameIndex.build(qnmMapping);
+    }
+    return localNameIndex.containsLocalName(localName);
+  }
+
+  /**
+   * Get a set of PCRs matching the specified collection of paths
+   *
+   * @param expressions the paths to lookup
+   * @return a set of PCRs matching the specified collection of paths
+   * @throws SirixException if parsing a path fails
+   */
+  public LongSet getPCRsForPaths(final Collection<Path<QNm>> expressions) throws PathException {
+    assertNotClosed();
+    final LongSet pcrs = new LongOpenHashSet();
+    for (final Path<QNm> path : expressions) {
+      pcrs.addAll(getPCRsForPath(path));
+    }
+    return pcrs;
+  }
+
+  /**
+   * Get the path node corresponding to the key.
+   *
+   * @param pathNodeKey path node key
+   * @return path node corresponding to the provided key, or null if not found or deleted
+   */
+  public PathNode getPathNodeForPathNodeKey(final long pathNodeKey) {
+    assertNotClosed();
+
+    // Safe bounds check
+    if (pathNodeKey < 0 || pathNodeKey >= pathNodeMapping.length) {
+      return null;
+    }
+
+    final StructNode node = pathNodeMapping[(int) pathNodeKey];
+    // Return null if the node is not a PathNode (e.g., if it's a DeletedNode)
+    return node instanceof PathNode pathNode
+        ? pathNode
+        : null;
+  }
+
+  @Override
+  public ImmutableNode getNode() {
+    assertNotClosed();
+    if (currentNode instanceof XmlDocumentRootNode) {
+      return ImmutableXmlDocumentRootNode.of((XmlDocumentRootNode) currentNode);
+    } else if (currentNode instanceof JsonDocumentRootNode) {
+      return ImmutableJsonDocumentRootNode.of((JsonDocumentRootNode) currentNode);
+    }
+    return ImmutablePathNode.of((PathNode) currentNode);
+  }
+
+  /**
+   * Get path class records (PCRs) for the specified path.
+   *
+   * @param path the path for which to get a set of PCRs
+   * @return set of PCRs belonging to the specified path
+   * @throws SirixException if anything went wrong
+   */
+  public LongSet getPCRsForPath(final Path<QNm> path) throws PathException {
+    var pcrSet = pathCache.get(path);
+
+    if (pcrSet != null) {
+      return pcrSet;
+    }
+
+    pcrSet = new LongOpenHashSet();
+
+    final boolean isAttributePattern = path.isAttribute();
+    final int pathLength = path.getLength();
+
+    final long nodeKey = currentNode.getNodeKey();
+    moveToDocumentRoot();
+    for (final Axis axis = new DescendantAxis(this); axis.hasNext();) {
+      axis.nextLong();
+      final PathNode node = this.getPathNode();
+
+      if (node == null) {
+        continue;
+      }
+
+      if (node.getLevel() < pathLength) {
+        continue;
+      }
+
+      if (isAttributePattern ^ (node.getPathKind() == NodeKind.ATTRIBUTE)) {
+        continue;
+      }
+
+      final Path<QNm> nodePath = getPath();
+      assert nodePath != null;
+      if (path.matches(nodePath)) {
+        pcrSet.add(node.getNodeKey());
+      }
+    }
+    moveTo(nodeKey);
+    pathCache.put(path, pcrSet);
+    return pcrSet;
+  }
+
+  @Override
+  public boolean hasChildren() {
+    assertNotClosed();
+    return getStructuralNode().getChildCount() > 0;
+  }
+
+  /**
+   * Get a path node.
+   *
+   * @return {@link PathNode} reference or null for the document root.
+   */
+  public PathNode getPathNode() {
+    assertNotClosed();
+    if (currentNode instanceof PathNode) {
+      return (PathNode) currentNode;
+    }
+    return null;
+  }
+
+  @Override
+  public boolean moveTo(final long nodeKey) {
+    assertNotClosed();
+
+    if (!init && nodeKey != 0) {
+      // Safe bounds check to avoid ArrayIndexOutOfBoundsException
+      if (nodeKey < 0 || nodeKey >= pathNodeMapping.length) {
+        if (DEBUG_PATH_SUMMARY) {
+          LOGGER.debug("[PATH_SUMMARY-MOVETO] nodeKey out of bounds: nodeKey={}, arrayLength={}", nodeKey,
+              pathNodeMapping.length);
+        }
+        return false;
+      }
+
+      final StructNode mappedNode = pathNodeMapping[(int) nodeKey];
+
+      // Check if node exists AND is a PathNode (not a DeletedNode)
+      if (mappedNode instanceof PathNode node) {
+        if (DEBUG_PATH_SUMMARY) {
+          LOGGER.debug("[PATH_SUMMARY-MOVETO] Found in pathNodeMapping: nodeKey={}", nodeKey);
+        }
+        currentNode = node;
+        return true;
+      } else {
+        if (DEBUG_PATH_SUMMARY) {
+          LOGGER.debug(
+              "[PATH_SUMMARY-MOVETO] NOT in pathNodeMapping or deleted: nodeKey={}, arrayLength={}, init={}, nodeType={}",
+              nodeKey, pathNodeMapping.length, init, mappedNode != null
+                  ? mappedNode.getClass().getSimpleName()
+                  : "null");
+        }
+        return false;
+      }
+    }
+
+    if (DEBUG_PATH_SUMMARY) {
+      LOGGER.debug("[PATH_SUMMARY-MOVETO] Loading from page (init={}): nodeKey={}", init, nodeKey);
+    }
+
+    // Remember old node and fetch new one.
+    final StructNode oldNode = currentNode;
+    StructNode newNode;
+    try {
+      newNode = storageEngineReader.getRecord(nodeKey, IndexType.PATH_SUMMARY, 0);
+    } catch (final SirixIOException e) {
+      newNode = null;
+    }
+
+    if (newNode == null) {
+      if (DEBUG_PATH_SUMMARY) {
+        LOGGER.debug("[PATH_SUMMARY-MOVETO]   -> Failed to load from page: nodeKey={}", nodeKey);
+      }
+      currentNode = oldNode;
+      return false;
+    } else {
+      if (DEBUG_PATH_SUMMARY) {
+        if (newNode instanceof PathNode pn) {
+          LOGGER.debug("[PATH_SUMMARY-MOVETO]   -> Loaded from page: nodeKey={}, refCount={}, level={}", nodeKey,
+              pn.getReferences(), pn.getLevel());
+        } else {
+          LOGGER.debug("[PATH_SUMMARY-MOVETO]   -> Loaded from page: nodeKey={}", nodeKey);
+        }
+      }
+      currentNode = newNode;
+      return true;
+    }
+  }
+
+  @Override
+  public boolean moveToParent() {
+    assertNotClosed();
+    if (!getStructuralNode().hasParent()) {
+      return false;
+    }
+    final var node = getStructuralNode();
+    if (node instanceof PathNode pathNode && pathNode.getParent() != null) {
+      currentNode = pathNode.getParent();
+      return true;
+    }
+    return moveTo(getStructuralNode().getParentKey());
+  }
+
+  @Override
+  public boolean moveToFirstChild() {
+    assertNotClosed();
+    if (!getStructuralNode().hasFirstChild()) {
+      return false;
+    }
+    final var node = getStructuralNode();
+    if (node instanceof PathNode pathNode && pathNode.getFirstChild() != null) {
+      currentNode = pathNode.getFirstChild();
+      return true;
+    }
+    return moveTo(getStructuralNode().getFirstChildKey());
+  }
+
+  @Override
+  public boolean moveToLeftSibling() {
+    assertNotClosed();
+    if (!getStructuralNode().hasLeftSibling()) {
+      return false;
+    }
+    final var node = getStructuralNode();
+    if (node instanceof PathNode pathNode && pathNode.getLeftSibling() != null) {
+      currentNode = pathNode.getLeftSibling();
+      return true;
+    }
+    return moveTo(getStructuralNode().getLeftSiblingKey());
+  }
+
+  @Override
+  public boolean moveToRightSibling() {
+    assertNotClosed();
+    if (!getStructuralNode().hasRightSibling()) {
+      return false;
+    }
+    final var node = getStructuralNode();
+    if (node instanceof PathNode pathNode && pathNode.getRightSibling() != null) {
+      currentNode = pathNode.getRightSibling();
+      return true;
+    }
+    return moveTo(getStructuralNode().getRightSiblingKey());
+  }
+
+  @Override
+  public void close() {
+    if (!isClosed) {
+      // Immediately release all references.
+      currentNode = null;
+      isClosed = true;
+
+      if (storageEngineReader != null && !storageEngineReader.isClosed()) {
+        storageEngineReader.close();
+      }
+    }
+  }
+
+  /**
+   * Make sure that the path summary is not yet closed when calling this method. Uses assert for zero
+   * overhead in production (assertions disabled by default). Enable with -ea JVM flag during
+   * development/testing.
+   */
+  private void assertNotClosed() {
+    assert !isClosed : "Path summary is already closed.";
+  }
+
+  @Override
+  public boolean moveToDocumentRoot() {
+    return moveTo(Fixed.DOCUMENT_NODE_KEY.getStandardProperty());
+  }
+
+  /**
+   * Get the current node as a structural node.
+   *
+   * @return structural node
+   */
+  private StructNode getStructuralNode() {
+    if (currentNode != null) {
+      return currentNode;
+    }
+    return new NullNode(null);
+  }
+
+  @Override
+  public int getId() {
+    throw new UnsupportedOperationException();
+  }
+
+  @Override
+  public int getRevisionNumber() {
+    assertNotClosed();
+    return storageEngineReader.getRevisionNumber();
+  }
+
+  @Override
+  public Instant getRevisionTimestamp() {
+    assertNotClosed();
+    return Instant.ofEpochMilli(storageEngineReader.getActualRevisionRootPage().getRevisionTimestamp());
+  }
+
+  @Override
+  public long getMaxNodeKey() {
+    assertNotClosed();
+    return storageEngineReader.getPathSummaryPage(storageEngineReader.getActualRevisionRootPage()).getMaxNodeKey(0);
+  }
+
+  @Override
+  public boolean moveToNextFollowing() {
+    assertNotClosed();
+    while (!getStructuralNode().hasRightSibling() && currentNode.hasParent()) {
+      moveToParent();
+    }
+    return moveToRightSibling();
+  }
+
+  @Override
+  public QNm getName() {
+    assertNotClosed();
+    if (currentNode instanceof NameNode nameNode) {
+      final QNm name = nameNode.getName();
+      if (name != null) {
+        return nameNode.getName();
+      }
+      final int uriKey = nameNode.getURIKey();
+      final String uri = uriKey == -1 || storageEngineReader.getResourceSession() instanceof JsonResourceSession
+          ? ""
+          : storageEngineReader.getName(nameNode.getURIKey(), NodeKind.NAMESPACE);
+      final int prefixKey = nameNode.getPrefixKey();
+      final String prefix = prefixKey == -1
+          ? ""
+          : storageEngineReader.getName(prefixKey, ((PathNode) currentNode).getPathKind());
+      final int localNameKey = nameNode.getLocalNameKey();
+      final String localName = localNameKey == -1
+          ? ""
+          : storageEngineReader.getName(localNameKey, ((PathNode) currentNode).getPathKind());
+      final var qNm = new QNm(uri, prefix, localName);
+      if (nameNode instanceof PathNode pathNode) {
+        pathNode.setName(qNm);
+      }
+      return qNm;
+    } else {
+      return null;
+    }
+  }
+
+  @Override
+  public int keyForName(final String pName) {
+    assertNotClosed();
+    return NamePageHash.generateHashForString(pName);
+  }
+
+  @Override
+  public String nameForKey(final int key) {
+    assertNotClosed();
+    if (currentNode instanceof PathNode node) {
+      return storageEngineReader.getName(key, node.getPathKind());
+    } else {
+      return "";
+    }
+  }
+
+  @Override
+  public boolean isClosed() {
+    return isClosed;
+  }
+
+  @Override
+  public ResourceSession<? extends NodeReadOnlyTrx, ? extends NodeTrx> getResourceSession() {
+    assertNotClosed();
+    return resourceSession;
+  }
+
+  @Override
+  public boolean moveToLastChild() {
+    assertNotClosed();
+    if (getStructuralNode().hasFirstChild()) {
+      moveToFirstChild();
+
+      while (getStructuralNode().hasRightSibling()) {
+        moveToRightSibling();
+      }
+
+      return true;
+    }
+    return false;
+  }
+
+  /**
+   * Get the path up to the root path node.
+   *
+   * @return path up to the root
+   */
+  public Path<QNm> getPath() {
+    PathNode currNode = getPathNode();
+    PathNode node = currNode;
+    if (node == null) {
+      moveToFirstChild();
+      node = getPathNode();
+
+      if (node == null) {
+        return null;
+      }
+    }
+    final Path<QNm> pathFromNode = node.getPath();
+    if (pathFromNode != null) {
+      return pathFromNode;
+    }
+    final long nodeKey = getNodeKey();
+    moveTo(node.getNodeKey());
+    final PathNode[] paths = new PathNode[node.getLevel()];
+    for (int i = node.getLevel() - 1; i >= 0; i--) {
+      paths[i] = node;
+      moveToParent();
+      node = getPathNode();
+    }
+
+    final Path<QNm> path = new Path<>();
+    for (final PathNode pathNode : paths) {
+      moveTo(pathNode.getNodeKey());
+      if (pathNode.getPathKind() == NodeKind.ATTRIBUTE) {
+        path.attribute(getName());
+      } else if (pathNode.getPathKind() == NodeKind.ARRAY) {
+        path.childArray();
+      } else if (pathNode.getPathKind() == NodeKind.OBJECT_NAMED_OBJECT) {
+        path.childObjectField(getName());
+      } else {
+        path.child(getName());
+      }
+    }
+    moveTo(nodeKey);
+    assert currNode != null;
+    currNode.setPath(path);
+    return path;
+  }
+
+  @Override
+  public String toString() {
+    final ToStringHelper helper = ToStringHelper.of(this);
+
+    if (currentNode instanceof PathNode node) {
+      helper.add("uri", storageEngineReader.getName(node.getURIKey(), node.getPathKind()));
+      helper.add("prefix", storageEngineReader.getName(node.getPrefixKey(), node.getPathKind()));
+      helper.add("localName", storageEngineReader.getName(node.getLocalNameKey(), node.getPathKind()));
+    }
+
+    helper.add("node", currentNode);
+    return helper.toString();
+  }
+
+  /**
+   * Get level of currently selected path node.
+   *
+   * @return level of currently selected path node
+   */
+  public int getLevel() {
+    assertNotClosed();
+    if (currentNode instanceof PathNode) {
+      assert getPathNode() != null;
+      return getPathNode().getLevel();
+    }
+    return 0;
+  }
+
+  @Override
+  public boolean hasNode(final long key) {
+    assertNotClosed();
+    final long currNodeKey = currentNode.getNodeKey();
+    final boolean retVal = moveTo(key);
+    final boolean movedBack = moveTo(currNodeKey);
+    assert movedBack : "moveTo(currNodeKey) must succeed!";
+    return retVal;
+  }
+
+  @Override
+  public boolean hasParent() {
+    assertNotClosed();
+    return currentNode.hasParent();
+  }
+
+  @Override
+  public boolean hasFirstChild() {
+    assertNotClosed();
+    return getStructuralNode().hasFirstChild();
+  }
+
+  @Override
+  public boolean hasLastChild() {
+    assertNotClosed();
+    // If it has a first child it also has a last child :)
+    return getStructuralNode().hasFirstChild();
+  }
+
+  @Override
+  public boolean hasLeftSibling() {
+    assertNotClosed();
+    return getStructuralNode().hasLeftSibling();
+  }
+
+  @Override
+  public boolean hasRightSibling() {
+    assertNotClosed();
+    return getStructuralNode().hasRightSibling();
+  }
+
+  @Override
+  public long getNodeKey() {
+    assertNotClosed();
+    return currentNode.getNodeKey();
+  }
+
+  @Override
+  public long getLeftSiblingKey() {
+    assertNotClosed();
+    return getStructuralNode().getLeftSiblingKey();
+  }
+
+  @Override
+  public long getRightSiblingKey() {
+    assertNotClosed();
+    return getStructuralNode().getRightSiblingKey();
+  }
+
+  @Override
+  public long getFirstChildKey() {
+    assertNotClosed();
+    return getStructuralNode().getFirstChildKey();
+  }
+
+  @Override
+  public long getLastChildKey() {
+    assertNotClosed();
+    if (getStructuralNode().hasFirstChild()) {
+      moveToFirstChild();
+      while (getStructuralNode().hasRightSibling()) {
+        moveToRightSibling();
+      }
+      return currentNode.getNodeKey();
+    }
+    return Fixed.NULL_NODE_KEY.getStandardProperty();
+  }
+
+  @Override
+  public long getParentKey() {
+    assertNotClosed();
+    return currentNode.getParentKey();
+  }
+
+  @Override
+  public NodeKind getKind() {
+    assertNotClosed();
+    return currentNode.getKind();
+  }
+
+  @Override
+  public long getPathNodeKey() {
+    assertNotClosed();
+    return -1;
+  }
+
+  @Override
+  public NodeKind getPathKind() {
+    assertNotClosed();
+    if (currentNode instanceof PathNode) {
+      return ((PathNode) currentNode).getPathKind();
+    }
+    return NodeKind.NULL;
+  }
+
+  @Override
+  public long getChildCount() {
+    assertNotClosed();
+    return getStructuralNode().getChildCount();
+  }
+
+  @Override
+  public long getDescendantCount() {
+    assertNotClosed();
+    return getStructuralNode().getDescendantCount();
+  }
+
+  @Override
+  public NodeKind getFirstChildKind() {
+    assertNotClosed();
+    return NodeKind.PATH;
+  }
+
+  @Override
+  public NodeKind getLastChildKind() {
+    assertNotClosed();
+    return NodeKind.PATH;
+  }
+
+  @Override
+  public NodeKind getLeftSiblingKind() {
+    assertNotClosed();
+    return NodeKind.PATH;
+  }
+
+  @Override
+  public NodeKind getParentKind() {
+    assertNotClosed();
+    if (currentNode.getParentKey() == Fixed.DOCUMENT_NODE_KEY.getStandardProperty()) {
+      final var currentStructNode = getStructuralNode();
+      moveToParent();
+      final var parentKind = currentNode.getKind();
+      currentNode = currentStructNode;
+      return parentKind;
+    }
+    if (currentNode.getParentKey() == Fixed.NULL_NODE_KEY.getStandardProperty()) {
+      return NodeKind.UNKNOWN;
+    }
+    return NodeKind.PATH;
+  }
+
+  @Override
+  public NodeKind getRightSiblingKind() {
+    assertNotClosed();
+    return NodeKind.PATH;
+  }
+
+  /**
+   * Get references.
+   *
+   * @return number of references of a node
+   */
+  public int getReferences() {
+    assertNotClosed();
+    if (currentNode.getKind() == NodeKind.XML_DOCUMENT) {
+      return 1;
+    } else {
+      assert getPathNode() != null;
+      return getPathNode().getReferences();
+    }
+  }
+
+  @Override
+  public boolean isDocumentRoot() {
+    assertNotClosed();
+    return currentNode.getKind() == NodeKind.XML_DOCUMENT || currentNode.getKind() == NodeKind.JSON_DOCUMENT;
+  }
+
+  @Override
+  public boolean moveToPrevious() {
+    assertNotClosed();
+    final StructNode node = getStructuralNode();
+    if (node.hasLeftSibling()) {
+      // Left sibling node.
+      boolean leftSiblMove = moveTo(node.getLeftSiblingKey());
+      // Now move down to rightmost descendant node if it has one.
+      while (hasFirstChild()) {
+        moveToLastChild();
+      }
+      return leftSiblMove;
+    }
+    // Parent node.
+    return moveTo(node.getParentKey());
+  }
+
+  @Override
+  public boolean moveToNext() {
+    assertNotClosed();
+    final StructNode node = getStructuralNode();
+    if (node.hasRightSibling()) {
+      // Right sibling node.
+      return moveTo(node.getRightSiblingKey());
+    }
+    // Next following node.
+    return moveToNextFollowing();
+  }
+
+  @Override
+  public CommitCredentials getCommitCredentials() {
+    assertNotClosed();
+    return storageEngineReader.getCommitCredentials();
+  }
+
+  public boolean isNameNode() {
+    assertNotClosed();
+    return currentNode instanceof NameNode;
+  }
+
+  public int getLocalNameKey() {
+    assertNotClosed();
+    if (currentNode instanceof NameNode) {
+      return ((NameNode) currentNode).getLocalNameKey();
+    }
+    return -1;
+  }
+
+  public int getPrefixKey() {
+    assertNotClosed();
+    if (currentNode instanceof NameNode nameNode) {
+      return nameNode.getPrefixKey();
+    }
+    return -1;
+  }
+
+  @Override
+  public long getHash() {
+    throw new UnsupportedOperationException();
+  }
+
+  @Override
+  public String getValue() {
+    throw new UnsupportedOperationException();
+  }
+
+  @Override
+  public SirixDeweyID getDeweyID() {
+    throw new UnsupportedOperationException();
+  }
+
+  @Override
+  public int getPreviousRevisionNumber() {
+    throw new UnsupportedOperationException();
+  }
+
+  public void clearCache() {
+    pathCache.clear();
+  }
+
+  public void removeFromCache(final QNm name) {
+    pathCache.keySet().removeIf(path -> path.tail().equals(name));
+  }
+
+  private static class DictionaryHashStrategy implements LongHash.Strategy {
+
+    @Override
+    public int hashCode(long l) {
+      return (int) (l ^ (l >>> 32));
+    }
+
+    @Override
+    public boolean equals(long l1, long l2) {
+      return l1 == l2;
+    }
+  }
+}

@@ -1,0 +1,59 @@
+{
+  "key": "tada",
+  "metadata": {
+    "nodeKey": 12
+  },
+  "value": {
+    "metadata": {
+      "nodeKey": 13
+    },
+    "value": [
+      {
+        "metadata": {
+          "nodeKey": 14
+        },
+        "value": [
+          {
+            "key": "foo",
+            "metadata": {
+              "nodeKey": 15
+            },
+            "value": "bar"
+          }
+        ]
+      },
+      {
+        "metadata": {
+          "nodeKey": 16
+        },
+        "value": [
+          {
+            "key": "baz",
+            "metadata": {
+              "nodeKey": 17
+            },
+            "value": false
+          }
+        ]
+      },
+      {
+        "metadata": {
+          "nodeKey": 18
+        },
+        "value": "boo"
+      },
+      {
+        "metadata": {
+          "nodeKey": 19
+        },
+        "value": {}
+      },
+      {
+        "metadata": {
+          "nodeKey": 20
+        },
+        "value": []
+      }
+    ]
+  }
+}

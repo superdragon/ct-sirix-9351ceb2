@@ -1,0 +1,141 @@
+package io.sirix.rest.crud.xml
+
+import io.vertx.core.buffer.Buffer
+import io.vertx.ext.web.Route
+import io.vertx.ext.web.RoutingContext
+import io.vertx.kotlin.coroutines.coAwait
+import io.sirix.access.Databases
+import io.sirix.api.xml.XmlNodeTrx
+import io.sirix.rest.crud.AbstractUpdateHandler
+import io.sirix.rest.crud.Revisions
+import io.sirix.rest.crud.SirixDBUser
+import io.sirix.service.xml.serialize.XmlSerializer
+import io.sirix.service.xml.shredder.XmlShredder
+import java.io.ByteArrayOutputStream
+import java.nio.file.Path
+import java.time.Instant
+import java.util.*
+import javax.xml.stream.XMLEventReader
+import io.sirix.rest.crud.moveToOrNotFound
+
+enum class XmlInsertionMode {
+    ASFIRSTCHILD {
+        override fun insert(
+            wtx: XmlNodeTrx, xmlReader: XMLEventReader, commitMessage: String?,
+            commitTimestamp: Instant?
+        ) {
+            wtx.insertSubtreeAsFirstChild(xmlReader)
+        }
+    },
+    ASRIGHTSIBLING {
+        override fun insert(
+            wtx: XmlNodeTrx, xmlReader: XMLEventReader, commitMessage: String?,
+            commitTimestamp: Instant?
+        ) {
+            wtx.insertSubtreeAsRightSibling(xmlReader)
+        }
+    },
+    ASLEFTSIBLING {
+        override fun insert(
+            wtx: XmlNodeTrx, xmlReader: XMLEventReader, commitMessage: String?,
+            commitTimestamp: Instant?
+        ) {
+            wtx.insertSubtreeAsLeftSibling(xmlReader)
+        }
+    },
+    REPLACE {
+        override fun insert(
+            wtx: XmlNodeTrx, xmlReader: XMLEventReader, commitMessage: String?,
+            commitTimestamp: Instant?
+        ) {
+            wtx.replaceNode(xmlReader)
+        }
+    };
+
+    abstract fun insert(
+        wtx: XmlNodeTrx, xmlReader: XMLEventReader, commitMessage: String?,
+        commitTimestamp: Instant?
+    )
+
+    companion object {
+        fun getInsertionModeByName(name: String) = valueOf(name.uppercase(Locale.getDefault()))
+    }
+}
+
+class XmlUpdate(location: Path) : AbstractUpdateHandler(location) {
+
+    override suspend fun update(
+        databaseName: String, resPathName: String, nodeId: Long?, insertionMode: String?,
+        resFileToStore: String, ctx: RoutingContext
+    ) {
+        val vertxContext = ctx.vertx().orCreateContext
+
+        vertxContext.executeBlocking {
+            val sirixDBUser = SirixDBUser.create(ctx)
+            val dbFile = location.resolve(databaseName)
+
+            var body: Buffer? = null
+
+            val database = Databases.openXmlDatabase(dbFile, sirixDBUser)
+
+            database.use {
+                val manager = database.beginResourceSession(resPathName)
+
+                manager.use {
+                    val commitMessage = ctx.queryParam("commitMessage").getOrNull(0)
+                    val commitTimestamp = getCommitTimestamp(ctx)
+
+                    val wtx = manager.beginNodeTrx()
+                    val (maxNodeKey, hash) = wtx.use {
+                        if (nodeId != null) {
+                            wtx.moveToOrNotFound(nodeId)
+                        }
+
+                        if (wtx.isDocumentRoot && wtx.hasFirstChild())
+                            wtx.moveToFirstChild()
+
+                        // Shared If-Match/legacy-ETag precondition from the base handler — the
+                        // previous inline copy only honored the legacy ETag request header.
+                        checkHashCode(ctx, wtx, manager.resourceConfig)
+
+                        val xmlReader = XmlShredder.createStringReader(resFileToStore)
+
+                        if (insertionMode != null)
+                            XmlInsertionMode.getInsertionModeByName(insertionMode)
+                                .insert(wtx, xmlReader, commitMessage, commitTimestamp)
+                        else
+                            wtx.replaceNode(xmlReader)
+
+                        if (nodeId != null)
+                            wtx.moveTo(nodeId)
+
+                        if (wtx.isDocumentRoot && wtx.hasFirstChild())
+                            wtx.moveToFirstChild()
+
+                        Pair(wtx.maxNodeKey, wtx.hash)
+                    }
+
+                    if (maxNodeKey > 5000) {
+                        handleResponse(ctx, maxNodeKey, hash, manager.resourceConfig, null)
+                    } else {
+                        val out = ByteArrayOutputStream()
+                        val serializerBuilder = XmlSerializer.XmlSerializerBuilder(manager, out)
+
+                        val serializer =
+                            serializerBuilder.emitIDs().emitRESTful().emitRESTSequence().prettyPrint().build()
+
+                        // The serializer reads the post-commit (most recent) revision.
+                        body = XmlSerializeHelper().serializeXml(
+                            serializer, out, ctx, manager, manager.mostRecentRevisionNumber, nodeId
+                        )
+                    }
+                }
+            }
+            if (body != null) {
+                ctx.response().end(body)
+            } else {
+                ctx.response().end()
+            }
+        }.coAwait()
+    }
+}
